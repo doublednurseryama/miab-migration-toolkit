@@ -1,8 +1,17 @@
 # MIAB Migration Toolkit
 
-**Status: Planning — not ready for production use. No migration code has been implemented.**
+**Status: Experimental development — read-only inventory prototype; not ready for production migration.**
 
-An open-source toolkit for administrators migrating from Mail-in-a-Box (MIAB) to mailcow, with optional Nextcloud migration support. Intended license: MIT for original code; third-party software retains its own licenses.
+Start with [current status](docs/STATUS.md) and [agent onboarding](AGENTS.md).
+
+```sh
+python3 -m unittest discover -s tests -v
+python3 inventory.py --db /path/to/users.sqlite
+```
+
+Use only an authorized, consistent administrator-prepared database snapshot. The report contains aggregate counts, not account identifiers or credential values. No target writes or network calls are implemented.
+
+An open-source toolkit for administrators migrating from Mail-in-a-Box (MIAB) to mailcow, with optional Nextcloud migration support. License: MIT for original code; third-party software retains its own licenses.
 
 ## Objectives
 
