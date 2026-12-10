@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.sqlite*
+*.db
+*.log
+.env*
+config.local.*
+reports/
+.handoff/
