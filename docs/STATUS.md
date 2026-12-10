@@ -12,7 +12,7 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
 
 ## Evidence
 
-`python3 -m unittest discover -s tests -v`: 22/22 pass on Python 3.10.20, 3.11.18, 3.12.3 and 3.13.18 (local, synthetic). CI workflow (3.10/3.12/3.13) remote runs not yet verified. No live compatibility evidence.
+`python3 -m unittest discover -s tests -v`: 22/22 pass on Python 3.10.20, 3.11.18, 3.12.3 and 3.13.18 (local, synthetic). GitHub Actions "Synthetic tests" (3.10/3.12/3.13) passed for this change (run 48675204638) and for main @ 82fa590 (run 48663571744). No live compatibility evidence.
 
 ## Known gaps
 
@@ -20,7 +20,7 @@ No live API client (saved snapshots only), source-version discovery, disk usage,
 
 ## Next authorized task
 
-Review the check list and statuses; then design (not implement) a dry-run provisioning plan from the report with synthetic conflict cases, after reviewing the actual target API in an isolated lab. Verify CI runs. No write operations before review of the actual target API/schema and isolated test design.
+Review the check list and statuses; then design (not implement) a dry-run provisioning plan from the report with synthetic conflict cases, after reviewing the actual target API in an isolated lab. No write operations before review of the actual target API/schema and isolated test design.
 
 Reproduce: `python3 -m unittest discover -s tests -v`
 
