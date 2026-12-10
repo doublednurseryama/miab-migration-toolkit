@@ -1,15 +1,21 @@
 # MIAB Migration Toolkit
 
-**Status: Experimental development — read-only inventory prototype; not ready for production migration.**
+**Status: Experimental development — read-only, offline inventory and compatibility report; not ready for production migration.**
 
 Start with [current status](docs/STATUS.md) and [agent onboarding](AGENTS.md).
 
 ```sh
 python3 -m unittest discover -s tests -v
-python3 inventory.py --db /path/to/users.sqlite
+python3 inventory.py --db /path/to/users.sqlite [--mailboxes-root /path/to/mail/mailboxes]
+python3 target_inventory.py --api-dir /path/to/private/mailcow-snapshot
+python3 compat.py --db /path/to/users.sqlite --api-dir /path/to/private/mailcow-snapshot
 ```
 
-Use only an authorized, consistent administrator-prepared database snapshot. The report contains aggregate counts, not account identifiers or credential values. No target writes or network calls are implemented.
+Use only an authorized, consistent administrator-prepared database snapshot. Reports contain aggregate counts and status labels, not account identifiers, domains or credential values. No target writes or network calls are implemented.
+
+The target snapshot is a private directory of saved mailcow GET responses taken with a **read-only** API key: `version.json` (`/api/v1/get/status/version`), `domain_all.json` (`/api/v1/get/domain/all`), `mailbox_all.json` (`/api/v1/get/mailbox/all`), `alias_all.json` (`/api/v1/get/alias/all`) and `alias_domain_all.json` (`/api/v1/get/alias-domain/all`). These files contain real identities: keep them outside Git (`reports/` is ignored), restrict permissions and delete them after use. A missing file makes the dependent checks `unknown`.
+
+Each compatibility check reports one of `ok`, `info`, `action_required`, `decision_required`, `unknown` or `blocker`. `migration_ready` is always `false`; a recognized password-hash prefix is never treated as import readiness.
 
 An open-source toolkit for administrators migrating from Mail-in-a-Box (MIAB) to mailcow, with optional Nextcloud migration support. License: MIT for original code; third-party software retains its own licenses.
 

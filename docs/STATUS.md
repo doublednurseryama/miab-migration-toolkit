@@ -1,10 +1,27 @@
 # Current status — 2026-12-10
 
-Development authorized; production migration not authorized. Initial aggregate source inventory implemented in inventory.py. Python 3.12.16, seven synthetic unittest cases passed locally. No actual MIAB or mailcow instance tested. No release or deployment. AI-generated implementation under human direction; model/effort not independently available in this environment.
+Development authorized; production migration not authorized. No actual MIAB or mailcow instance tested. No release or deployment.
 
-Next authorized task: extend synthetic fixtures for actual MIAB schema variations, aliases (including domain/auto aliases), quota semantics and archived accounts; implement a separate aggregate target inventory using sanitized mailcow API fixtures. Establish compatibility report with explicit unknowns and mismatch warnings; never infer import readiness from a recognized hash prefix. Then design a dry-run provisioning plan with synthetic conflict checks. Do not implement write operations before review of actual target API/schema and isolated test design.
+## Implemented (synthetic evidence only)
 
-Known gaps: no source-version discovery, disk usage, domain mapping, alias destinations, target discovery, password import, mailbox sync, Nextcloud or SSO. Current output only classifies known hash prefixes (not valid hash contents or target compatibility). Unknown schemes are grouped and never printed. CI configuration pending verification. No production testing.
+- `inventory.py` — aggregate source inventory (schema v2). Adds quota classes (unlimited / megabytes / gigabytes / bare bytes / invalid), alias classes (address, catch-all, domain alias, multi-target domain alias, multi-destination, empty destination, permitted senders), auto_aliases counts, alias sources shadowing users, admin count, allowlisted MFA type counts, distinct domain counts and optional archived-mailbox count from a mailboxes directory. v1 keys retained.
+- `target_inventory.py` — offline aggregate mailcow inventory from saved read-only API responses (version, domains, mailboxes, aliases, alias domains). Handles `{}` as empty, absent files, malformed JSON, malformed/duplicate records and missing fields.
+- `compat.py` — offline compatibility report: domains missing on target, mailbox and alias collisions, destination-only mailboxes (blocker: dsync risk), catch-alls, domain-alias matches/conflicts, IDNA auto domain aliases, permitted senders, quota semantics and target domain limits, password-scheme classification (never "ready"), MFA, admin privileges, archived mailboxes, target data quality. Identities are compared in memory only; output is counts and status labels.
 
-Reproduce: python3 -m unittest discover -s tests -v
-Run inventory on an authorized administrator-prepared database snapshot: python3 inventory.py --db /path/to/users.sqlite
+Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-users.sh, setup/migrate.py, management/mailconfig.py); mailcow-dockerized @ 4721f2e (data/web/api/openapi.yaml). Upstream MIAB has no domain_aliases table; domain aliases are `@a -> @b` rows. MIAB quota strings go to Dovecot as bytes; mailcow quotas are bytes with 0 = unlimited.
+
+## Evidence
+
+`python3 -m unittest discover -s tests -v`: 22/22 pass on Python 3.10.20, 3.11.18, 3.12.3 and 3.13.18 (local, synthetic). GitHub Actions "Synthetic tests" (3.10/3.12/3.13) passed for this change (run 48675204638) and for main @ 82fa590 (run 48663571744). No live compatibility evidence.
+
+## Known gaps
+
+No live API client (saved snapshots only), source-version discovery, disk usage, Sieve/filters, app passwords, Nextcloud, SSO, password import, provisioning or mailbox sync. Source DB is read twice by `compat.py` (inventory then facts); use a consistent snapshot. Domain-alias handling of mailcow's alias-domain semantics (same local part) vs MIAB `@a -> @b` is assumed equivalent but unverified. Status thresholds are conservative proposals for review.
+
+## Next authorized task
+
+Review the check list and statuses; then design (not implement) a dry-run provisioning plan from the report with synthetic conflict cases, after reviewing the actual target API in an isolated lab. No write operations before review of the actual target API/schema and isolated test design.
+
+Reproduce: `python3 -m unittest discover -s tests -v`
+
+Provenance: AI-assisted implementation under human direction. Session 2026-12-10 (second): Claude Opus 5.5 (claude-opus-5-5); reasoning effort not exposed in the environment.
