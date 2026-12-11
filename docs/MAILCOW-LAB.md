@@ -19,6 +19,8 @@ Run 48846462031 (commit 897a731): **37 of 37 checks passed**, with no failed, sk
 
 | P8 | Credential lifecycle (run 48857004856, 70/70): a UI change stores `{BLF-CRYPT}` (`MAILCOW_PASS_SCHEME`), while a preserved `{SHA512-CRYPT}` hash is unchanged after many logins. A pre-hashed API password (`edit/mailbox`) is stored verbatim and logs in. `hash-import --rollback` restores the source hash and gate; **without a cache flush the rolled-back password still logged in** (measured), after flush and `doveadm kick` it is refused on IMAP, POP3, SMTP and DAV and an open IMAP session ends; the source password is refused because the gate is back; `gate-status --changed-after <rollback>` reports `pending_change`; re-run idempotent. A rollback interrupted before its second write recorded `interrupted`, flushed the first write and left its marker; the next run flushed first, reported `previous_run_interrupted` and finished (`already_rolled_back` 1, `rolled_back_verified` 1). Receipts without secrets. |
 
+| Task 3: Sieve, EAS, SOGo | (run 48861126409, 91/91) The preserved hash works for ManageSieve (4190, STARTTLS + AUTHENTICATE PLAIN) and ActiveSync (`OPTIONS` 200 with `MS-ASProtocolVersions` 2.5–14.1). Wrong passwords are refused (Sieve `NO`, EAS 401). The UI login with the preserved hash lands in SOGo, and SSO works. SOGo's own login form answers 403 (mailcow sets random SOGo passwords). The gated mailbox is refused on Sieve and EAS. Before the forced change, the UI login is not sent to SOGo and SSO is blocked. **After the change, webmail opens before the protocols are released**, while Sieve and EAS stay gated. After release, Sieve and EAS work with the new password and refuse the old one. After rollback, both refuse it and the UI login is not sent to SOGo. |
+
 ## Failed runs (kept as evidence)
 
 | Run | Result | Cause and correction |
@@ -34,8 +36,5 @@ Run 48846462031 (commit 897a731): **37 of 37 checks passed**, with no failed, sk
 
 ## Not covered by this lab
 
-- A toolkit command that writes preserved hashes. The lab writes them with one guarded SQL statement; a reviewed import step is not designed yet.
-- Rollback to the previous hash, and whether mailcow rewrites the hash with `MAILCOW_PASS_SCHEME` after a change.
-- ManageSieve, ActiveSync (EAS) and SOGo web login with a preserved hash.
 - The dsync wrapper over SSH, alias-domain equivalence, and app passwords.
 - Real MIAB data, real backups, remote backends, production sizes and timing.
