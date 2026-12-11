@@ -43,6 +43,14 @@ mail.lab.test (127.0.0.1 via /etc/hosts), then proves end to end:
       target-only mail, source unchanged; refusals over real SSH; pull from
       inside dovecot-mailcow (stock image has no SSH client; added in the
       lab container only)
+  P10 (phase key "A") alias and domain-alias migration: a MIAB-schema source
+      with a multi-destination alias, an alias with permitted_senders, a
+      catch-all and a domain alias is planned with the real planner against
+      a fresh capture, applied through the API (lab harness), and checked
+      over SMTP: delivery for each kind, unknown address refused, and
+      send-as rules (destinations may send as an alias without
+      permitted_senders; with them only the listed mailbox may); sender_acl
+      read-back; re-plan is all exists_skip; re-apply is idempotent
 
 Every password is random per run and never printed. The report (JSON) has
 results only. Needs root (Docker), git, Duplicity and GnuPG. Never point it
@@ -98,7 +106,7 @@ class Lab:
         self.report = report
         self.api_key = "lab-" + secrets.token_hex(24)
         self.pw = {name: secrets.token_urlsafe(18)
-                   for name in ("gated", "open", "temp", "new", "wrong", "api_hash", "later_g", "later_o")}
+                   for name in ("gated", "open", "temp", "new", "wrong", "api_hash", "later_g", "later_o", "alias")}
         self.src_hash = {}
         self.ca = None
 
@@ -1003,11 +1011,186 @@ LogLevel VERBOSE
         shutil.rmtree(keys, ignore_errors=True)
 
 
+def _apply_alias_actions(lab, plan):
+    """Lab harness: apply the plan's domain and alias actions through the mailcow API.
+
+    Not a toolkit apply step. edit/mailbox `sender_acl` replaces the mailbox's whole explicit list
+    (functions.mailbox.inc.php @ 4721f2e: DELETE ... WHERE logged_in_as, then INSERT), so the plan's
+    `add_sender_acl` is applied as read, union, write.
+    """
+    applied = {}
+    for a in plan["actions"]:
+        if a["status"] not in ("proposed", "needs_verification"):
+            continue
+        prm = a["params"]
+        if a["op"] == "create_domain":
+            r = lab.post("/api/v1/add/domain", {k: str(v) for k, v in prm.items()})
+            lab.wait_sogo()
+        elif a["op"] == "create_alias_domain":
+            r = lab.post("/api/v1/add/alias-domain", {k: str(v) for k, v in prm.items()})
+        elif a["op"] == "create_alias":
+            r = lab.post("/api/v1/add/alias", {k: str(v) for k, v in prm.items()})
+        elif a["op"] == "edit_mailbox_sender_acl":
+            current = lab.api()._call("GET", f"/api/v1/get/mailbox/{urllib.parse.quote(prm['mailbox'])}")
+            acl = sorted(set(current.get("sender_acl") or []) | {prm["add_sender_acl"]})
+            r = lab.post("/api/v1/edit/mailbox", {"items": [prm["mailbox"]], "attr": {"sender_acl": acl}})
+        else:
+            continue
+        entries = r if isinstance(r, list) else [r]
+        applied[(a["op"], a["object"])] = all(isinstance(e, dict) and e.get("type") == "success" for e in entries)
+    return applied
+
+
+def _p10(lab):
+    """P10 alias and domain-alias migration: MIAB-style aliases -> planner -> mailcow API -> SMTP behaviour."""
+    import plan as planner
+    import sqlite3
+    d2, ad = "lab2.test", "aliasdom.test"
+    ann, ben = f"ann@{DOMAIN}", f"ben@{DOMAIN}"
+    for local in ("ann", "ben"):
+        r = lab.post("/api/v1/add/mailbox", {"local_part": local, "domain": DOMAIN, "name": f"Lab {local}",
+                                             "quota": "512", "password": lab.pw["temp"],
+                                             "password2": lab.pw["temp"], "active": "1", "force_pw_update": "0"})
+        lab.check("P10", f"add_mailbox_{local}", isinstance(r, list) and r and r[0].get("type") == "success")
+    work = lab.work / "p10"
+    work.mkdir(mode=0o700, exist_ok=True)
+    db = work / "users.sqlite"
+    db.unlink(missing_ok=True)
+    with sqlite3.connect(db) as c:
+        c.executescript("""
+CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE,
+  password TEXT NOT NULL, extra, privileges TEXT NOT NULL DEFAULT '', quota TEXT NOT NULL DEFAULT '0');
+CREATE TABLE aliases (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL UNIQUE,
+  destination TEXT NOT NULL, permitted_senders TEXT);
+CREATE TABLE auto_aliases (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL UNIQUE,
+  destination TEXT NOT NULL, permitted_senders TEXT);""")  # upstream MIAB schema (setup/mail-users.sh)
+        c.executemany("INSERT INTO users(email,password,quota) VALUES (?,?,?)",
+                      [(u, lab.miab_hash(lab.pw["temp"]), "512M") for u in (ann, ben)])
+        c.executemany("INSERT INTO aliases(source,destination,permitted_senders) VALUES (?,?,?)", [
+            (f"sales@{DOMAIN}", f"{ann},{ben}", None),          # multi-destination; destinations may send as it
+            (f"team@{DOMAIN}", ben, ann),                       # permitted_senders: only ann may send as it
+            (f"@{d2}", ann, None),                              # catch-all on a domain the plan creates
+            (f"@{ad}", f"@{DOMAIN}", None),                     # domain alias
+        ])
+    c.close()
+    os.chmod(db, 0o600)
+    inputs = {"domains": {d2: {"maxquota_mib": 1024, "defquota_mib": 512, "quota_mib": 4096,
+                               "mailboxes": 10, "aliases": 10}}}
+
+    def capture(name):
+        cap = work / name
+        shutil.rmtree(cap, ignore_errors=True)
+        capture_target.capture(f"https://{HOST}", lab.api_key, cap,
+                               opener=lambda req, timeout: urllib.request.urlopen(req, timeout=timeout,
+                                                                                  context=lab.tls()))
+        return cap
+
+    plan = planner.build_plan(db, capture("cap-before"), inputs=inputs)
+    st = {(a["op"], a["object"]): a["status"] for a in plan["actions"]}
+    want = {("create_domain", DOMAIN): "exists_skip", ("create_domain", d2): "proposed",
+            ("create_alias_domain", ad): "proposed", ("create_alias", f"sales@{DOMAIN}"): "proposed",
+            ("create_alias", f"team@{DOMAIN}"): "proposed", ("create_alias", f"@{d2}"): "proposed",
+            ("edit_mailbox_sender_acl", f"{ann}|team@{DOMAIN}"): "needs_verification",
+            ("create_mailbox", ann): "exists_skip", ("create_mailbox", ben): "exists_skip"}
+    lab.check("P10", "plan_statuses_as_expected", all(st.get(k) == v for k, v in want.items())
+              # The lab target also holds earlier phases' mailboxes, which the source does not list.
+              and plan["plan_blockers"] == ["destination_only_mailboxes"], blockers=plan["plan_blockers"], unexpected=sorted(f"{k[0]}:{st.get(k)}" for k, v in want.items()
+                                                                if st.get(k) != v))
+    sales = next(a for a in plan["actions"] if a["object"] == f"sales@{DOMAIN}")["params"]
+    team = next(a for a in plan["actions"] if a["object"] == f"team@{DOMAIN}")["params"]
+    lab.check("P10", "plan_maps_permitted_senders_to_sender_allowed", sales.get("sender_allowed") == 1
+              and team.get("sender_allowed") == 0)
+    applied = _apply_alias_actions(lab, plan)
+    lab.check("P10", "plan_actions_applied", len(applied) == 6 and all(applied.values()),
+              applied=sum(applied.values()), attempted=len(applied))
+    lab.post("/api/v1/edit/mailbox", {"items": [ann, ben], "attr": {"password": lab.pw["alias"],
+                                                                    "password2": lab.pw["alias"]}})
+    lab.flush_auth_cache()
+
+    def submit(user, sender, rcpts, tag):
+        mid = f"<p10-{tag}-{secrets.token_hex(4)}@synth.invalid>"
+        body = (f"From: {sender}\r\nTo: {', '.join(rcpts)}\r\nSubject: {tag}\r\nMessage-ID: {mid}\r\n"
+                f"Date: {email.utils.formatdate()}\r\n\r\nbody {tag}\r\n")
+        try:
+            with smtplib.SMTP("127.0.0.1", 587, timeout=30) as c:
+                c.starttls(context=lab._loose())
+                c.login(user, lab.pw["alias"])
+                refused = c.sendmail(sender, rcpts, body)
+            return ("partial" if refused else "ok"), mid, sorted(refused)
+        except smtplib.SMTPRecipientsRefused as e:
+            return "refused", mid, sorted(e.recipients)
+        except smtplib.SMTPSenderRefused as e:
+            return "refused", mid, [str(e.smtp_code)]
+        except (smtplib.SMTPException, OSError) as e:
+            return "error", mid, [type(e).__name__]
+
+    def delivered(user, mid, timeout=90):
+        end = time.time() + timeout
+        while time.time() < end:
+            out = lab.dovecot("doveadm", "-f", "tab", "fetch", "-u", user, "hdr.message-id", "all",
+                              check=False).stdout
+            if mid in out:
+                return True
+            time.sleep(3)
+        return False
+
+    # Delivery through the migrated aliases (authenticated submission as ann, envelope from ann).
+    r, mid, _ = submit(ann, ann, [f"sales@{DOMAIN}"], "sales")
+    lab.check("P10", "multi_destination_alias_delivers_to_every_destination", r == "ok"
+              and delivered(ann, mid) and delivered(ben, mid), result=r)
+    r, mid, _ = submit(ann, ann, [f"team@{DOMAIN}"], "team")
+    lab.check("P10", "alias_delivers_to_destination", r == "ok" and delivered(ben, mid), result=r)
+    r, mid, _ = submit(ann, ann, [f"anything-{secrets.token_hex(3)}@{d2}"], "catchall")
+    lab.check("P10", "catch_all_delivers", r == "ok" and delivered(ann, mid), result=r)
+    r, mid, _ = submit(ann, ann, [f"ben@{ad}"], "aliasdom")
+    lab.check("P10", "domain_alias_delivers_to_same_local_part", r == "ok" and delivered(ben, mid), result=r)
+    r, _, _ = submit(ann, ann, [f"nobody-{secrets.token_hex(3)}@{DOMAIN}"], "unknown")
+    lab.check("P10", "unknown_address_on_primary_domain_refused", r == "refused", result=r)
+
+    # Sending as an alias (MIAB permitted_senders semantics).
+    cases = (("destination_may_send_as_alias_without_permitted_senders", ben, f"sales@{DOMAIN}", "ok"),
+             ("permitted_sender_may_send_as_alias", ann, f"team@{DOMAIN}", "ok"),
+             ("destination_not_permitted_when_permitted_senders_set", ben, f"team@{DOMAIN}", "refused"),
+             ("mailbox_may_not_send_as_other_mailbox", ben, ann, "refused"))
+    for name, user, sender, expected in cases:
+        r, _, _ = submit(user, sender, [ann], name)
+        lab.check("P10", name, r == expected, result=r)
+    r, _, _ = submit(ben, f"ben@{ad}", [ann], "send-as-alias-domain")
+    lab.report.setdefault("notes", []).append(f"P10 observed: a mailbox sending as its alias-domain address "
+                                              f"(local@alias-domain) -> {r} (recorded, not asserted)")
+
+    # Read-back and idempotent re-plan.
+    acl = lab.api()._call("GET", f"/api/v1/get/mailbox/{urllib.parse.quote(ann)}").get("sender_acl") or []
+    lab.check("P10", "sender_acl_read_back", acl == [f"team@{DOMAIN}"], entries=len(acl))
+    again = planner.build_plan(db, capture("cap-after"), inputs=inputs)
+    rest = {(a["op"], a["object"]): a["status"] for a in again["actions"]
+            if a["op"] in ("create_domain", "create_alias_domain", "create_alias")}
+    lab.check("P10", "replan_after_apply_is_all_exists_skip", rest and all(v == "exists_skip" for v in rest.values()),
+              statuses=sorted(set(rest.values())))
+    # Run 48868849235: the re-plan emits no sender-ACL action for an alias that already exists (plan.py
+    # skips the permitted-sender loop), and the target capture has no sender ACLs, so ACL drift is not seen.
+    lab.check("P10", "replan_emits_no_sender_acl_action_for_existing_alias",
+              not any(a["op"] == "edit_mailbox_sender_acl" for a in again["actions"]))
+    # Seed an unrelated, valid entry (mailcow drops addresses that are not existing aliases or mailboxes;
+    # run 48869746661). A whole mailcow domain is accepted for an admin.
+    lab.post("/api/v1/edit/mailbox", {"items": [ann], "attr": {"sender_acl": [f"@{d2}"]}})
+    seeded = lab.api()._call("GET", f"/api/v1/get/mailbox/{urllib.parse.quote(ann)}").get("sender_acl") or []
+    lab.check("P10", "unrelated_sender_acl_seeded", seeded == [f"@{d2}"], entries=len(seeded))
+    applied = _apply_alias_actions(lab, {"actions": [a for a in plan["actions"]
+                                                     if a["op"] == "edit_mailbox_sender_acl"]})
+    applied2 = _apply_alias_actions(lab, {"actions": [a for a in plan["actions"]
+                                                      if a["op"] == "edit_mailbox_sender_acl"]})
+    acl = lab.api()._call("GET", f"/api/v1/get/mailbox/{urllib.parse.quote(ann)}").get("sender_acl") or []
+    lab.check("P10", "sender_acl_apply_keeps_existing_entries_and_is_idempotent",
+              all(applied.values()) and all(applied2.values())
+              and sorted(acl) == sorted([f"@{d2}", f"team@{DOMAIN}"]), entries=len(acl))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--workdir", required=True, type=Path)
     parser.add_argument("--report", required=True, type=Path)
-    parser.add_argument("--phases", default="123456789")
+    parser.add_argument("--phases", default="123456789A")
     args = parser.parse_args(argv)
     if os.geteuid() != 0:
         print("Run as root on a disposable runner or VM.", file=sys.stderr)
@@ -1016,7 +1199,7 @@ def main(argv=None):
     lab = Lab(args.workdir, report)
     steps = {"1": lab.up, "2": lab.provision, "3": lab.preserve_hashes, "4": lab.login_matrix,
              "5": lab.forced_change, "6": lab.release, "7": lab.backup_import,
-             "8": lambda: _p8(lab), "9": lambda: _p9(lab)}
+             "8": lambda: _p8(lab), "9": lambda: _p9(lab), "A": lambda: _p10(lab)}
     try:
         for p in args.phases:
             if steps[p]() is False and p == "1":
