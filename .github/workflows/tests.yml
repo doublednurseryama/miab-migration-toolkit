@@ -30,13 +30,14 @@ jobs:
           echo 'exit 101' | sudo tee /usr/sbin/policy-rc.d >/dev/null
           sudo chmod +x /usr/sbin/policy-rc.d
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends dovecot-core duplicity gnupg
+          sudo apt-get install -y -q --no-install-recommends dovecot-core duplicity gnupg openssh-server
           sudo rm -f /usr/sbin/policy-rc.d
+          sudo install -d -m 0755 /run/sshd
           id vmail || sudo useradd -r -u 5000 -U -d /nonexistent -s /usr/sbin/nologin vmail
           dovecot --version
           duplicity --version
       - name: Lab integration tests
         run: |
-          sudo MIAB_LAB_DOVECOT=1 MIAB_LAB_DUPLICITY=1 python3 -m unittest discover -s tests -p "test_lab_*.py" -v 2>&1 | tee lab.log
+          sudo MIAB_LAB_DOVECOT=1 MIAB_LAB_DUPLICITY=1 MIAB_LAB_SSH=1 python3 -m unittest discover -s tests -p "test_lab_*.py" -v 2>&1 | tee lab.log
           grep -q "^OK$" lab.log
           ! grep -q "skipped" lab.log
