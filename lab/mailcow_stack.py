@@ -1225,10 +1225,17 @@ def _p11(lab):
     lab.check("P11", "default_policy_locks_webmail", params.get("sogo_access") == 0
               and params.get("webmail_gate") == "enable_at_release" and params.get("protocol_gate"))
     flags = {k: str(v) for k, v in params.items() if k in ("force_pw_update",) + policy.RELEASE_FLAGS}
+    # Run 48875092431: eight 512 MiB mailboxes had used the lab domain's whole 4096 MiB quota.
+    r = lab.post("/api/v1/edit/domain", {"items": [DOMAIN], "attr": {"quota": "16384", "maxquota": "1024",
+                                                                     "mailboxes": "40", "aliases": "40"}})
+    lab.check("P11", "lab_domain_limits_raised", isinstance(r, list) and r and r[0].get("type") == "success",
+              msg=str((r[0] if isinstance(r, list) and r else r).get("msg"))[:200] if r else None)
     r = lab.post("/api/v1/add/mailbox", dict({"local_part": "web", "domain": DOMAIN, "name": "Lab web", "quota": "512",
                                               "password": lab.pw["temp"], "password2": lab.pw["temp"],
                                               "active": "1"}, **flags))
-    lab.check("P11", "add_mailbox_with_policy_flags", isinstance(r, list) and r and r[0].get("type") == "success")
+    if not lab.check("P11", "add_mailbox_with_policy_flags", isinstance(r, list) and r and r[0].get("type") == "success",
+                     msg=str(r)[:300]):
+        return
     state, _ = lab.api().mailbox(u)
     lab.check("P11", "flags_read_back", all(state[k] == v for k, v in flags.items()))
     before_change = hash_import.ComposeTarget(lab.mc).sql("SELECT NOW();\n")[0]
