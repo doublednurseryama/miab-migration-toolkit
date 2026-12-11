@@ -1,22 +1,23 @@
 """P13 complete automated migration rehearsal and recovery tests against the mailcow lab (synthetic only).
 
-Flow, using the toolkit's own planners and command templates:
+Flow, using only the toolkit's own commands (`miabmig capture`, `plan`, `sync-plan`,
+`provision-apply`, `verify-messages`, `gate-status`, `access-restore`) and its sync
+command templates, as an operator would run them:
   1. a MIAB-layout source (users.sqlite with SHA512-CRYPT hashes, aliases with
      permitted_senders, Maildirs under mail/mailboxes/<domain>/<user> served by
      a private Dovecot 2.3) and a fresh capture of mailcow;
-  2. `plan.build_plan` with a private policy and operator inputs, and
-     `sync_plan.build_sync_plan` with the default transport (ssh-dsync-push);
-  3. a lab harness applies the provisioning plan through the API (the toolkit
-     has no apply step): domain, staged mailboxes (active=2) with preserved
-     hashes sent pre-hashed, aliases, send-as permissions;
+  2. the provisioning plan and the sync plan with the same private policy and
+     operator inputs (default transport ssh-dsync-push);
+  3. `provision-apply`: dry run, execute (staged active=2 mailboxes with
+     preserved hashes, aliases, send-as permissions), idempotent re-run;
+     re-plan is all exists_skip;
   4. the rendered push templates run over real SSH into a forced command on
-     the mailcow host; message-level verification after every sync;
+     the mailcow host; `verify-messages` after every sync;
   5. recovery: an initial copy killed mid-transfer resumes with the
      incremental template; a sync with the transport down fails without
-     changing the target and succeeds once it is back; re-plan after apply is
-     all exists_skip;
+     changing the target and succeeds once it is back;
   6. cutover: activation, mail on both sides, final sync, verification;
-     credential gate: forced change, gate-status, access-restore;
+     credential gate: forced change, `gate-status`, `access-restore`;
      alias delivery and send-as on the migrated domain.
 Everything is random per run and never printed.
 """
@@ -35,19 +36,10 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.parse
-import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-import access_restore  # noqa: E402
-import capture_target  # noqa: E402
-import credential_gate  # noqa: E402
 from lab.dovecot_lab import DovecotLab  # noqa: E402
-import message_verify  # noqa: E402
-import plan as planner  # noqa: E402
-import policy as policy_mod  # noqa: E402
-import sync_plan  # noqa: E402
 
 PHASE = "P13"
 RDOM = "rh.test"
@@ -217,21 +209,45 @@ def run(lab, fetch_fields, host, base_domain):
     src.doveadm("force-resync", "-u", h2, "INBOX")
     check("source_ready", count(src.export(h2)) == big, messages=count(src.export(h2)))
 
+    # Every step below runs the toolkit's own commands (`miabmig ...`), as an operator would.
+    key = work / "api-key"
+    key.write_text(lab.api_key + "\n")
+    os.chmod(key, 0o600)
+    env = dict(os.environ, SSL_CERT_FILE=str(lab.ca))  # the lab's self-signed CA for `capture`
+    base_url = f"https://{host}"
+
+    def cli(*args):
+        r = subprocess.run([sys.executable, str(ROOT / "miabmig.py"), *map(str, args)], capture_output=True,
+                           text=True, env=env, timeout=900, cwd=str(work))
+        try:
+            out = json.loads(r.stdout) if r.stdout.strip() else None
+        except ValueError:
+            out = None
+        return r.returncode, out, lab.redact(r.stderr)[-300:]
+
     def capture(name):
-        cap = work / name
-        capture_target.capture(f"https://{host}", lab.api_key, cap,
-                               opener=lambda req, timeout: urllib.request.urlopen(req, timeout=timeout,
-                                                                                  context=lab.tls()))
-        return cap
+        rc, _, err = cli("capture", "--base-url", base_url, "--api-key-file", key, "--out", work / name)
+        if rc != 0:
+            raise RuntimeError(f"miabmig capture exited {rc}: {err}")
+        return work / name
+
+    def private(path):
+        return json.loads(Path(path).read_text())
 
     # 2. Plans.
     pol_file = work / "policy.json"
     pol_file.write_text(json.dumps({"accounts": {svc: {"class": "service", "rotation_plan_ref": "lab"}}}))
-    pol = policy_mod.load_policy(pol_file)
-    inputs = {"domains": {RDOM: {"maxquota_mib": 1024, "defquota_mib": 256, "quota_mib": 4096,
-                                 "mailboxes": 10, "aliases": 10}}, "sender_acl_remove": []}
+    inputs_file = work / "inputs.json"
+    inputs_file.write_text(json.dumps({"domains": {RDOM: {"maxquota_mib": 1024, "defquota_mib": 256,
+                                                          "quota_mib": 4096, "mailboxes": 10, "aliases": 10}}}))
+    for f in (pol_file, inputs_file):
+        os.chmod(f, 0o600)
     cap0 = capture("cap0")
-    prov = planner.build_plan(db, cap0, domains=[RDOM], policy=pol, inputs=inputs)
+    plan_file = work / "provisioning-plan.json"
+    rc, _, err = cli("plan", "--db", db, "--api-dir", cap0, "--out", plan_file, "--domain", RDOM,
+                     "--policy", pol_file, "--inputs", inputs_file)
+    check("cli_plan", rc == 0, rc=rc, stderr=err)
+    prov = private(plan_file)
     st = {(a["op"], a["object"]): a for a in prov["actions"]}
     check("plan_domain_and_humans_proposed", st[("create_domain", RDOM)]["status"] == "proposed"
           and all(st[("create_mailbox", u)]["status"] == "proposed" for u in (h1, h2))
@@ -240,20 +256,41 @@ def run(lab, fetch_fields, host, base_domain):
     check("plan_humans_gated_and_webmail_locked", all(
         st[("create_mailbox", u)]["params"].get("protocol_gate") and st[("create_mailbox", u)]["params"]["sogo_access"] == 0
         for u in (h1, h2)))
-    sync = sync_plan.build_sync_plan(db, cap0, src.mailboxes, domains=[RDOM], policy=pol, inputs=inputs)
+    sync_file = work / "sync-plan.json"
+    rc, _, err = cli("sync-plan", "--db", db, "--api-dir", cap0, "--mailboxes-root", src.mailboxes, "--out",
+                     sync_file, "--domain", RDOM, "--policy", pol_file, "--inputs", inputs_file)
+    check("cli_sync_plan", rc == 0, rc=rc, stderr=err)
+    sync = private(sync_file)
     items = {i["account"]: i for i in sync["accounts"]}
     check("sync_plan_default_push_and_initial_backup", sync["transport"] == "ssh-dsync-push" and all(
         items[u]["phases"][0]["method"] == "dsync_backup" and items[u]["phases"][0]["transport"] == "ssh-dsync-push"
         for u in users), statuses=sorted({i["status"] for i in items.values()}))
 
-    # 3. Apply.
-    applied = apply_plan(lab, prov, hashes)
-    check("apply_all_actions_succeeded", applied and all(applied.values()),
-          applied=sum(applied.values()), attempted=len(applied))
+    # 3. Apply with the guarded executor (`miabmig provision-apply`), dry run first.
+    apply_args = ["provision-apply", "--plan", plan_file, "--source-db", db, "--base-url", base_url,
+                  "--api-key-file", key, "--ca-file", lab.ca, "--receipt-dir", work / "apply-receipts",
+                  "--accept-needs-verification"]  # svc: reviewed rotation reference
+    rc, out, err = cli(*apply_args)
+    check("cli_provision_apply_dry_run_writes_nothing", rc == 0 and out and set(out["result_counts"]) == {"would_apply"}
+          and lab.api()._call("GET", f"/api/v1/get/domain/{RDOM}") in ({}, []),
+          counts=(out or {}).get("result_counts"), stderr=err)
+    rc, out, err = cli(*apply_args, "--execute")
+    check("cli_provision_apply_executes_verified", rc == 0 and out and out["result_counts"] == {"applied_verified": 7},
+          counts=(out or {}).get("result_counts"), stderr=err)
+    lab.wait_sogo()  # restart_sogo=1 (follow-up reported by the executor)
+    rc, out, err = cli(*apply_args, "--execute")
+    check("cli_provision_apply_rerun_idempotent", rc == 0 and out and out["result_counts"] == {"already_applied": 7},
+          counts=(out or {}).get("result_counts"))
+    receipts = "".join(p.read_text() for p in (work / "apply-receipts").glob("provision-apply-*.json"))
+    check("apply_receipts_without_secrets", receipts and not any(h in receipts for h in hashes.values())
+          and not any(v in receipts for v in pw.values()))
     state, _ = lab.api().mailbox(h1)
     check("staged_mailboxes_login_disabled", state["active"] == "2" and state["force_pw_update"] == "1"
           and state["sogo_access"] == "0")
-    replan = planner.build_plan(db, capture("cap1"), domains=[RDOM], policy=pol, inputs=inputs)
+    replan_file = work / "replan.json"
+    rc, _, _ = cli("plan", "--db", db, "--api-dir", capture("cap1"), "--out", replan_file, "--domain", RDOM,
+                   "--policy", pol_file, "--inputs", inputs_file)
+    replan = private(replan_file)
     rest = {a["status"] for a in replan["actions"]}
     check("replan_after_apply_all_exists_skip", rest == {"exists_skip"}, statuses=sorted(rest))
 
@@ -271,14 +308,14 @@ def run(lab, fetch_fields, host, base_domain):
 
         def compare(account, drop=()):
             t = "".join(line + "\n" for line in target(account).splitlines() if not any(d in line for d in drop))
-            d = Path(tempfile.mkdtemp(prefix="rh-"))
+            d = Path(tempfile.mkdtemp(prefix="rh-", dir=work))
             (d / "s").mkdir()
             (d / "t").mkdir()
-            (d / "s" / "a.tsv").write_text(src.export(account))
-            (d / "t" / "a.tsv").write_text(t)
-            summary = message_verify.compare_dirs(d / "s", d / "t")[0]
+            (d / "s" / f"{account}.tsv").write_text(src.export(account))
+            (d / "t" / f"{account}.tsv").write_text(t)
+            _, summary, _ = cli("verify-messages", "--source-dir", d / "s", "--target-dir", d / "t")
             shutil.rmtree(d, ignore_errors=True)
-            return summary
+            return summary or {"verdict": "verify_messages_failed", "messages_compared": 0}
 
         for u in (h1, svc):
             r = go(u, 0)
@@ -365,22 +402,21 @@ def run(lab, fetch_fields, host, base_domain):
     new = secrets.token_urlsafe(18)
     lab.pw["rehearsal_new"] = new
     check("forced_change_with_preserved_password", lab.ui_change(h1, pw[h1], new))
-    gate_dir = Path(tempfile.mkdtemp(prefix="rh-gate-"))
-    cap = capture("cap-gate")
-    summary, details = credential_gate.evaluate(prov, json.loads((cap / "mailbox_all.json").read_text()),
-                                                changed_after=before_change)
-    by = {d["object"]: d for d in details}
+    gate_file = work / "gate.json"
+    rc, summary, err = cli("gate-status", "--plan", plan_file, "--api-dir", capture("cap-gate"), "--changed-after",
+                           before_change, "--out", gate_file)
+    by = {d["object"]: d for d in private(gate_file)["details"]} if rc == 0 else {}
     check("gate_status_h1_release_candidate_h2_pending", by[h1]["state"] == "release_candidate"
           and by[h2]["state"] == "pending_change" and by[h1]["proposed_action"]["params"].get("sogo_access") == 1,
-          states=summary["state_counts"])
-    result = access_restore.run(lab.api(), [(h1, list(by[h1]["proposed_action"]["params"]))], gate_dir / "r",
-                                execute=True)
-    check("access_restore_h1_verified", result["result_counts"] == {"enabled_verified": 1})
+          states=(summary or {}).get("state_counts"))
+    rc, result, err = cli("access-restore", "--gate-file", gate_file, "--base-url", base_url, "--api-key-file", key,
+                          "--ca-file", lab.ca, "--receipt-dir", work / "restore-receipts", "--execute")
+    check("cli_access_restore_h1_verified", rc == 0 and result and result["result_counts"] == {"enabled_verified": 1},
+          counts=(result or {}).get("result_counts"), stderr=err)
     lab.flush_auth_cache()
     lab.expect(PHASE, "released_new_password_imap_ok", lab.imap, h1, new, "ok")
     lab.expect(PHASE, "released_old_password_refused", lab.imap, h1, pw[h1], "refused")
     lab.expect(PHASE, "h2_still_gated", lab.imap, h2, pw[h2], "refused")
-    shutil.rmtree(gate_dir, ignore_errors=True)
 
     # Aliases on the migrated domain.
     mid = submit(lab, f"ann@{base_domain}", lab.pw["alias"], [f"team@{RDOM}"], "team")
@@ -438,39 +474,3 @@ def wait_for(lab, user, mid, timeout=90):
             return True
         time.sleep(3)
     return False
-
-
-def apply_plan(lab, prov, hashes):
-    """Lab harness for the provisioning plan (not a toolkit apply step)."""
-    applied = {}
-    for a in prov["actions"]:
-        if a["status"] not in ("proposed", "needs_verification"):
-            continue
-        prm = dict(a["params"])
-        if a["op"] == "create_domain":
-            r = lab.post("/api/v1/add/domain", {k: str(v) for k, v in prm.items()})
-            lab.wait_sogo()
-        elif a["op"] == "create_mailbox":
-            cred = prm.get("credential")
-            if cred == "preserve_source_hash":
-                secret = hashes[a["object"]]  # pre-hashed API password, stored verbatim (lab P8)
-            else:
-                secret = secrets.token_urlsafe(24)  # never stored; rotation is coordinated separately
-            body = {"local_part": prm["local_part"], "domain": prm["domain"], "name": prm["local_part"],
-                    "quota": str(prm["quota"]), "active": str(prm["active"]), "password": secret,
-                    "password2": secret, "force_pw_update": str(prm["force_pw_update"])}
-            body.update({k: str(prm[k]) for k in policy_mod.RELEASE_FLAGS if k in prm})
-            r = lab.post("/api/v1/add/mailbox", body)
-        elif a["op"] == "create_alias":
-            r = lab.post("/api/v1/add/alias", {k: str(v) for k, v in prm.items()})
-        elif a["op"] == "create_alias_domain":
-            r = lab.post("/api/v1/add/alias-domain", {k: str(v) for k, v in prm.items()})
-        elif a["op"] == "edit_mailbox_sender_acl":
-            cur = lab.api()._call("GET", f"/api/v1/get/mailbox/{urllib.parse.quote(prm['mailbox'])}")
-            acl = sorted(set(cur.get("sender_acl") or []) | {prm["add_sender_acl"]})
-            r = lab.post("/api/v1/edit/mailbox", {"items": [prm["mailbox"]], "attr": {"sender_acl": acl}})
-        else:
-            continue
-        entries = r if isinstance(r, list) else [r]
-        applied[(a["op"], a["object"])] = all(isinstance(e, dict) and e.get("type") == "success" for e in entries)
-    return applied

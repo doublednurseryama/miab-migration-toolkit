@@ -3,7 +3,7 @@
 Subcommands forward to the individual tools:
   inventory, target, storage, compat, plan, sync-plan, verify, verify-messages, diff, nextcloud, gate, capture,
   backup-chain, discover, restore-stage, gate-status,
-  access-restore, hash-import
+  access-restore, hash-import, provision-apply
 plus:
   run    run every applicable read-only step into a new private run directory
   guide  ask for the inputs interactively, confirm, then do `run`
@@ -35,6 +35,7 @@ import inventory
 import message_verify
 import nextcloud_inventory
 import plan
+import provision_apply
 import restore_stage
 import storage_inventory
 import snapshot
@@ -52,6 +53,7 @@ FORWARD = {
     "backup-chain": duplicity_chain.main, "discover": discover.main,
     "restore-stage": restore_stage.main, "gate-status": credential_gate.main,
     "access-restore": access_restore.main, "hash-import": hash_import.main,
+    "provision-apply": provision_apply.main,
 }
 
 

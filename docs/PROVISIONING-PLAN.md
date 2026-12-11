@@ -83,3 +83,25 @@ Plan-level blockers come from the compatibility checks (for example, destination
   - Credential choice: keep the source hash when its scheme is lab-verified (`proposed`); when the scheme is only documented as verifiable, keep it but mark `needs_verification`; otherwise use a unique temporary credential generated at apply time and delivered out of band.
   - Service and shared accounts get no interactive change and need a coordinated rotation plan reference; without one they are `needs_decision`. A shared account with `"mailcow_shared": true` becomes a mailcow shared mailbox (`shared=1`, no login); it needs a private `members_ref` (otherwise `needs_decision`).
   - Scheme labels are classified inside SQLite per account. Hash values never enter Python or a plan.
+
+## Guarded executor (`miabmig provision-apply`, lab only)
+
+`provision_apply.py` applies a reviewed plan through the mailcow API.
+
+**Before any write it refuses** a plan that is not 0600, structural plan problems, unresolved operator inputs, plan blockers not accepted by name (`--accept-blocker`), a source database that changed since planning (fingerprint), a non-lab host, and preserved hashes that fail the strict scheme pattern.
+
+**Which actions run:** only `proposed` actions, plus `needs_verification` actions with `--accept-needs-verification`. Every other status is skipped, and so is any action whose requirements did not end applied.
+
+**For each action:**
+- Read the target first. A matching object is `already_applied`, so re-runs are idempotent. A differing one is `conflict_on_target`, and the run stops.
+- Otherwise write, then read back the planned values (`applied_verified`). Anything else stops the run.
+
+**Credentials:**
+- Preserved hashes are sent pre-hashed (lab P8).
+- Temporary credentials go only to 0600 files under `--temp-credential-dir` for out-of-band delivery.
+- Rotation accounts get an unusable random password that is never stored.
+- Shared no-login mailboxes get none.
+
+**Send-as permissions:** written as read, union, write; approved removals as read, remove, write.
+
+**Run safety:** an exclusive lock; private receipts without secrets. The default is a dry run, and `--execute` writes. Lab-verified in P13 (rehearsal).
