@@ -43,6 +43,7 @@ results only. Needs root (Docker), git, Duplicity and GnuPG. Never point it
 at real hosts or data.
 """
 import argparse
+import base64
 import email.utils
 import http.cookiejar
 import imaplib
@@ -55,6 +56,7 @@ import re
 import secrets
 import shutil
 import smtplib
+import socket
 import ssl
 import subprocess
 import sys
@@ -78,6 +80,28 @@ import hash_import  # noqa: E402
 
 HOST = "mail.lab.test"
 DOMAIN = "lab.test"
+
+
+def sieve_capabilities(stream):
+    """Read the quoted capability lines and terminal status of the lab server."""
+    capabilities = {}
+    for _ in range(32):
+        line = stream.readline(4097)
+        if re.fullmatch(rb'OK(?: "[^"\r\n]*")?\r\n', line, re.I):
+            return capabilities
+        match = re.fullmatch(rb'"([A-Z0-9-]+)"(?: "([^"\r\n]*)")?\r\n', line, re.I)
+        if not match or len(line) > 4096:
+            break
+        capabilities[match[1].upper()] = (match[2] or b"").upper().split()
+    raise ValueError("invalid ManageSieve capabilities")
+
+
+def sieve_auth_outcome(line):
+    if len(line) <= 4096 and re.fullmatch(rb'OK(?: "[^"\r\n]*")?\r\n', line, re.I):
+        return "ok", "authentication accepted"
+    if re.fullmatch(rb'NO "(?:Authentication|Authorization) failed\.?"\r\n', line, re.I):
+        return "refused", "authentication denied"
+    return "error", "unexpected authentication reply"
 FETCH_FIELDS = "mailbox uid guid size.virtual flags hdr.message-id"
 
 
@@ -413,6 +437,26 @@ class Lab:
         except (smtplib.SMTPException, OSError) as e:
             return "error", f"{type(e).__name__}: {e}"[:200]
 
+    def sieve(self, user, password):
+        """Authenticate only after STARTTLS verifies the disposable lab's certificate."""
+        try:
+            with socket.create_connection(("127.0.0.1", 4190), timeout=20) as plain:
+                with plain.makefile("rb") as stream:
+                    if b"STARTTLS" not in sieve_capabilities(stream):
+                        return "error", "STARTTLS unavailable"
+                    plain.sendall(b"STARTTLS\r\n")
+                    if sieve_auth_outcome(stream.readline(4097))[0] != "ok":
+                        return "error", "STARTTLS rejected"
+                with self.tls().wrap_socket(plain, server_hostname=HOST) as secure:
+                    with secure.makefile("rb") as stream:
+                        if b"PLAIN" not in sieve_capabilities(stream).get(b"SASL", []):
+                            return "error", "SASL PLAIN unavailable after TLS"
+                        auth = base64.b64encode(f"\0{user}\0{password}".encode())
+                        secure.sendall(b'AUTHENTICATE "PLAIN" "' + auth + b'"\r\n')
+                        return sieve_auth_outcome(stream.readline(4097))
+        except (OSError, ValueError) as exc:
+            return "error", type(exc).__name__
+
     DAV_PATHS = ("/SOGo/dav/{u}/Calendar/personal/", "/SOGo/dav/{u}/Contacts/personal/", "/SOGo/dav/{u}/")
 
     def dav(self, user, password):
@@ -457,9 +501,12 @@ class Lab:
         self.expect("P4", "preserved_hash_smtp", self.smtp, o, self.pw["open"], "ok")
         self.expect("P4", "preserved_hash_pop3", self.pop3, o, self.pw["open"], "ok")
         self.expect("P4", "preserved_hash_dav", self.dav, o, self.pw["open"], "ok")
+        self.expect("P4", "preserved_hash_sieve", self.sieve, o, self.pw["open"], "ok")
         self.expect("P4", "wrong_password_imap_refused", self.imap, o, self.pw["wrong"], "refused")
+        self.expect("P4", "wrong_password_sieve_refused", self.sieve, o, self.pw["wrong"], "refused")
         self.expect("P4", "temporary_api_password_replaced", self.imap, o, self.pw["temp"], "refused")
-        for proto, fn in (("imap", self.imap), ("pop3", self.pop3), ("smtp", self.smtp), ("dav", self.dav)):
+        for proto, fn in (("imap", self.imap), ("pop3", self.pop3), ("smtp", self.smtp), ("dav", self.dav),
+                          ("sieve", self.sieve)):
             self.expect("P4", f"gated_{proto}_denied", fn, g, self.pw["gated"], "refused")
         self.expect("P4", "shared_mailbox_has_no_login", self.imap, s, self.pw["temp"], "refused")
 
@@ -523,6 +570,8 @@ class Lab:
         self.expect("P6", "new_password_smtp", self.smtp, g, self.pw["new"], "ok")
         self.expect("P6", "new_password_pop3", self.pop3, g, self.pw["new"], "ok")
         self.expect("P6", "new_password_dav", self.dav, g, self.pw["new"], "ok")
+        self.expect("P6", "new_password_sieve", self.sieve, g, self.pw["new"], "ok")
+        self.expect("P6", "old_password_refused_sieve", self.sieve, g, self.pw["gated"], "refused")
         shutil.rmtree(tmp, ignore_errors=True)
 
     # ---- P7 ------------------------------------------------------------
@@ -655,9 +704,11 @@ def _p8(lab):
     except (imaplib.IMAP4.abort, imaplib.IMAP4.error, OSError):
         alive = False
     lab.check("P8", "open_session_ended_by_kick", not alive)
-    for proto, fn in (("imap", lab.imap), ("pop3", lab.pop3), ("smtp", lab.smtp), ("dav", lab.dav)):
+    for proto, fn in (("imap", lab.imap), ("pop3", lab.pop3), ("smtp", lab.smtp), ("dav", lab.dav),
+                      ("sieve", lab.sieve)):
         lab.expect("P8", f"after_flush_new_password_refused_{proto}", fn, g, lab.pw["new"], "refused")
     lab.expect("P8", "source_password_gated_again_imap", lab.imap, g, lab.pw["gated"], "refused")
+    lab.expect("P8", "source_password_gated_again_sieve", lab.sieve, g, lab.pw["gated"], "refused")
     state, _ = lab.api().mailbox(g)
     lab.check("P8", "forced_change_and_gate_restored", state["force_pw_update"] == "1"
               and all(state[p] == "0" for p in GATED_PROTOCOLS))
