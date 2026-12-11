@@ -38,8 +38,10 @@ The credential review branch binds SQL and Dovecot operations to the local Docke
 
 Run 48877328970 at `8e19703` passed 70/70 on the hardened code, including interrupted rollback recovery and the empty-session kick outcome.
 
+The ActiveSync follow-up exercises authenticated OPTIONS capability negotiation and explicit credential denial. Its hosted result is tracked separately from the 70-check run.
+
 ## Not covered by this lab
 
-- ManageSieve, ActiveSync (EAS) and SOGo web login with a preserved hash.
+- ManageSieve, ActiveSync synchronization and SOGo web login with a preserved hash.
 - The dsync wrapper over SSH, alias-domain equivalence, and app passwords.
 - Real MIAB data, real backups, remote backends, production sizes and timing.

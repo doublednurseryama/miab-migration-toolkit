@@ -43,8 +43,10 @@ results only. Needs root (Docker), git, Duplicity and GnuPG. Never point it
 at real hosts or data.
 """
 import argparse
+import base64
 import email.utils
 import http.cookiejar
+import http.client
 import imaplib
 import json
 import mailbox
@@ -439,6 +441,26 @@ class Lab:
             return "refused", detail
         return "error", detail
 
+    def eas(self, user, password):
+        """Check authenticated ActiveSync capability negotiation on the disposable stack."""
+        token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+        client = http.client.HTTPSConnection(HOST, timeout=20, context=self.tls())
+        try:
+            # An explicit connection prevents forwarding credentials on redirects.
+            client.request("OPTIONS", "/Microsoft-Server-ActiveSync",
+                           headers={"Authorization": f"Basic {token}"})
+            response = client.getresponse()
+            if (response.status == 200 and response.getheader("MS-ASProtocolVersions")
+                    and response.getheader("MS-ASProtocolCommands")):
+                return "ok", "ActiveSync protocol versions and commands advertised"
+            if response.status == 401:
+                return "refused", "HTTP 401"
+            return "error", f"unexpected ActiveSync response: HTTP {response.status}"
+        except (OSError, http.client.HTTPException) as exc:
+            return "error", type(exc).__name__
+        finally:
+            client.close()
+
     def expect(self, phase, name, probe, user, password, want):
         outcome, detail = probe(user, password)
         return self.check(phase, name, outcome == want, outcome=outcome, detail=self.redact(detail))
@@ -457,9 +479,12 @@ class Lab:
         self.expect("P4", "preserved_hash_smtp", self.smtp, o, self.pw["open"], "ok")
         self.expect("P4", "preserved_hash_pop3", self.pop3, o, self.pw["open"], "ok")
         self.expect("P4", "preserved_hash_dav", self.dav, o, self.pw["open"], "ok")
+        self.expect("P4", "preserved_hash_eas", self.eas, o, self.pw["open"], "ok")
         self.expect("P4", "wrong_password_imap_refused", self.imap, o, self.pw["wrong"], "refused")
+        self.expect("P4", "wrong_password_eas_refused", self.eas, o, self.pw["wrong"], "refused")
         self.expect("P4", "temporary_api_password_replaced", self.imap, o, self.pw["temp"], "refused")
-        for proto, fn in (("imap", self.imap), ("pop3", self.pop3), ("smtp", self.smtp), ("dav", self.dav)):
+        for proto, fn in (("imap", self.imap), ("pop3", self.pop3), ("smtp", self.smtp), ("dav", self.dav),
+                          ("eas", self.eas)):
             self.expect("P4", f"gated_{proto}_denied", fn, g, self.pw["gated"], "refused")
         self.expect("P4", "shared_mailbox_has_no_login", self.imap, s, self.pw["temp"], "refused")
 
@@ -523,6 +548,8 @@ class Lab:
         self.expect("P6", "new_password_smtp", self.smtp, g, self.pw["new"], "ok")
         self.expect("P6", "new_password_pop3", self.pop3, g, self.pw["new"], "ok")
         self.expect("P6", "new_password_dav", self.dav, g, self.pw["new"], "ok")
+        self.expect("P6", "new_password_eas", self.eas, g, self.pw["new"], "ok")
+        self.expect("P6", "old_password_refused_eas", self.eas, g, self.pw["gated"], "refused")
         shutil.rmtree(tmp, ignore_errors=True)
 
     # ---- P7 ------------------------------------------------------------
@@ -655,9 +682,11 @@ def _p8(lab):
     except (imaplib.IMAP4.abort, imaplib.IMAP4.error, OSError):
         alive = False
     lab.check("P8", "open_session_ended_by_kick", not alive)
-    for proto, fn in (("imap", lab.imap), ("pop3", lab.pop3), ("smtp", lab.smtp), ("dav", lab.dav)):
+    for proto, fn in (("imap", lab.imap), ("pop3", lab.pop3), ("smtp", lab.smtp), ("dav", lab.dav),
+                      ("eas", lab.eas)):
         lab.expect("P8", f"after_flush_new_password_refused_{proto}", fn, g, lab.pw["new"], "refused")
     lab.expect("P8", "source_password_gated_again_imap", lab.imap, g, lab.pw["gated"], "refused")
+    lab.expect("P8", "source_password_gated_again_eas", lab.eas, g, lab.pw["gated"], "refused")
     state, _ = lab.api().mailbox(g)
     lab.check("P8", "forced_change_and_gate_restored", state["force_pw_update"] == "1"
               and all(state[p] == "0" for p in GATED_PROTOCOLS))
