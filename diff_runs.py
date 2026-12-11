@@ -14,14 +14,29 @@ import json
 from pathlib import Path
 import sys
 
+from snapshot import ManifestKeyError, load_key, verify
+
 
 class IntegrityError(Exception):
     pass
 
 
-def load_run(path):
+SIGNATURE_FILE = "manifest.hmac"
+
+
+def load_run(path, key=None):
+    """Load a run directory, verifying completeness, checksums and (with key) the HMAC."""
     path = Path(path)
-    manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+    raw_manifest = (path / "manifest.json").read_bytes()
+    if key is not None:
+        sig = path / SIGNATURE_FILE
+        if not sig.is_file() or not verify(key, raw_manifest, sig.read_text(encoding="ascii", errors="replace")):
+            raise IntegrityError("manifest signature missing or invalid")
+    manifest = json.loads(raw_manifest)
+    listed = set(manifest.get("outputs", {}))
+    present = {p.name for p in path.iterdir()} - {"manifest.json", SIGNATURE_FILE}
+    if present != listed:
+        raise IntegrityError("run directory files do not match the manifest")
     data = {}
     for filename, digest in manifest.get("outputs", {}).items():
         if "/" in filename or filename.startswith("."):
@@ -95,17 +110,23 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("before", type=Path, help="Earlier run directory")
     parser.add_argument("after", type=Path, help="Later run directory")
+    parser.add_argument("--manifest-key", type=Path, help="Private HMAC key; require signed manifests")
     args = parser.parse_args(argv)
     try:
-        a_manifest, a = load_run(args.before)
-        b_manifest, b = load_run(args.after)
+        key = load_key(args.manifest_key) if args.manifest_key else None
+        a_manifest, a = load_run(args.before, key)
+        b_manifest, b = load_run(args.after, key)
     except IntegrityError as exc:
         print(f"Integrity failure: {exc}.", file=sys.stderr)
         return 4
+    except ManifestKeyError as exc:
+        print(f"Run diff refused: {exc}.", file=sys.stderr)
+        return 2
     except (OSError, ValueError):
         print("Run diff failed: unreadable run directory or manifest.", file=sys.stderr)
         return 2
     result = diff(a_manifest, a, b_manifest, b)
+    result["manifests_authenticated"] = key is not None
     print(json.dumps(result, indent=2, sort_keys=True))
     return 1 if result["drift"] else 0
 

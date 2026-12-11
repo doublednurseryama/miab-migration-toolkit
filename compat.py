@@ -12,6 +12,7 @@ import sqlite3
 import sys
 
 from inventory import UnsupportedSchema, classify_aliases, inventory_with_facts, _domain
+from snapshot import snapshot_checks
 from storage_inventory import storage_inventory
 from target_inventory import summarize, target_facts
 
@@ -215,6 +216,7 @@ def report(db, api_dir, mailboxes_root=None, sieve_root=None):
         _check(checks, "target_data_quality", "unknown",
                malformed_records=sum(tgt["malformed_records"].values()),
                missing_fields=sum(tgt["missing_fields"].values()))
+    checks.extend(snapshot_checks(db, api_dir))
     storage = None
     if mailboxes_root is not None:
         storage = storage_inventory(mailboxes_root, sieve_root)

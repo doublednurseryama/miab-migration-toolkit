@@ -7,6 +7,7 @@ Start with [current status](docs/STATUS.md) and [agent onboarding](AGENTS.md).
 ```sh
 python3 -m unittest discover -s tests -v
 python3 miabmig.py guide        # interactive, read-only
+python3 miabmig.py capture --base-url https://<mailcow host> --api-key-file /private/ro.key --out /private/snap-1   # five read-only GETs
 python3 miabmig.py nextcloud --db /path/to/owncloud.db [--miab-db /path/to/users.sqlite]   # optional module
 python3 miabmig.py gate /private/runs/run-B [--decisions /private/decisions.json] [--verify-details /private/verify.json]   # advisory go/no-go
 python3 miabmig.py diff /private/runs/run-A /private/runs/run-B   # aggregate drift between rehearsals
@@ -37,6 +38,8 @@ The target snapshot is a private directory of saved mailcow GET responses taken 
 `verify_sync.py` compares source and target Maildir metadata after a sync (per-folder counts, flags, UIDVALIDITY, subscriptions; never byte sizes, because mailcow encrypts mail at rest). It exits 0 only for `consistent_metadata`, which still does not prove message content integrity.
 
 `gates.py` (`miabmig gate`) evaluates a run directory against the go/no-go gates in [docs/RUNBOOK.md](docs/RUNBOOK.md), a generic rehearsal and cutover template. A full pass only means `go_pending_human_approval`.
+
+Snapshot consistency (`snapshot.py`) is part of every compatibility report: SQLite `quick_check`, hot journal or non-empty WAL beside the copy, the target capture window (from `capture.json` written by `miabmig capture`, otherwise file times) and source/target skew. `miabmig run --manifest-key` signs the run manifest with HMAC-SHA256 (key file at least 32 bytes, mode 0600); `diff` and `gate` with `--manifest-key` refuse unsigned or altered manifests, and always refuse run directories with missing or extra files.
 
 Credential handling is research only: see [docs/CREDENTIALS.md](docs/CREDENTIALS.md).
 

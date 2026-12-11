@@ -15,6 +15,7 @@ from pathlib import Path
 import sys
 
 from diff_runs import IntegrityError, load_run
+from snapshot import ManifestKeyError, load_key
 
 REQUIRED_DECISIONS = ("sync_transport", "credential_strategy", "nextcloud_auth_path",
                       "rollback_plan", "backup_restore_verified")
@@ -40,8 +41,8 @@ def _decisions(path):
     return not missing, {"missing_or_incomplete": missing}
 
 
-def evaluate(run_dir, decisions=None, verify_details=None):
-    manifest, data = load_run(run_dir)
+def evaluate(run_dir, decisions=None, verify_details=None, key=None):
+    manifest, data = load_run(run_dir, key)
     gates = []
     failed_steps = [s["step"] for s in manifest.get("steps", []) if s.get("result") == "failed"]
     target = data.get("target_inventory.json", {})
@@ -97,6 +98,7 @@ def evaluate(run_dir, decisions=None, verify_details=None):
                            verdict=summary.get("verdict")))
     all_pass = all(g["status"] == "pass" for g in gates)
     return {"schema_version": 1, "scope": "advisory-go-no-go", "gates": gates,
+            "manifest_authenticated": key is not None,
             "overall": "go_pending_human_approval" if all_pass else "no_go",
             "human_approval_required": True, "migration_ready": False}
 
@@ -106,12 +108,17 @@ def main(argv=None):
     parser.add_argument("run_dir", type=Path)
     parser.add_argument("--decisions", type=Path, help="Operator decisions JSON (see docs/RUNBOOK.md)")
     parser.add_argument("--verify-details", type=Path, help="verify_sync.py --out file")
+    parser.add_argument("--manifest-key", type=Path, help="Private HMAC key; require a signed manifest")
     args = parser.parse_args(argv)
     try:
-        result = evaluate(args.run_dir, args.decisions, args.verify_details)
+        key = load_key(args.manifest_key) if args.manifest_key else None
+        result = evaluate(args.run_dir, args.decisions, args.verify_details, key)
     except IntegrityError as exc:
         print(f"Integrity failure: {exc}.", file=sys.stderr)
         return 4
+    except ManifestKeyError as exc:
+        print(f"Gate evaluation refused: {exc}.", file=sys.stderr)
+        return 2
     except (OSError, ValueError, AttributeError):
         print("Gate evaluation failed: unreadable run directory or input file.", file=sys.stderr)
         return 2

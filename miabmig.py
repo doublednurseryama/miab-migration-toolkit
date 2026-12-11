@@ -1,7 +1,7 @@
 """MIAB -> mailcow migration toolkit: single entry point (read-only, offline).
 
 Subcommands forward to the individual tools:
-  inventory, target, storage, compat, plan, sync-plan, verify, diff, nextcloud, gate
+  inventory, target, storage, compat, plan, sync-plan, verify, diff, nextcloud, gate, capture
 plus:
   run    run every applicable read-only step into a new private run directory
   guide  ask for the inputs interactively, confirm, then do `run`
@@ -20,6 +20,7 @@ from pathlib import Path
 import sqlite3
 import sys
 
+import capture_target
 import compat
 import diff_runs
 import gates
@@ -27,6 +28,7 @@ import inventory
 import nextcloud_inventory
 import plan
 import storage_inventory
+import snapshot
 import sync_plan
 import target_inventory
 import verify_sync
@@ -37,6 +39,7 @@ FORWARD = {
     "inventory": inventory.main, "target": target_inventory.main, "storage": storage_inventory.main,
     "compat": compat.main, "plan": plan.main, "sync-plan": sync_plan.main, "verify": verify_sync.main,
     "diff": diff_runs.main, "nextcloud": nextcloud_inventory.main, "gate": gates.main,
+    "capture": capture_target.main,
 }
 
 
@@ -57,7 +60,7 @@ def make_run_dir(run_root, now=None):
 
 
 def run_all(db, api_dir, run_root, mailboxes_root=None, sieve_root=None, domains=None,
-            accounts=None, now=None, nextcloud_db=None, policy=None, inputs=None):
+            accounts=None, now=None, nextcloud_db=None, policy=None, inputs=None, manifest_key=None):
     """Run every applicable read-only step. Returns (run_dir, manifest)."""
     run = make_run_dir(run_root, now)
     steps, outputs = [], {}
@@ -114,8 +117,13 @@ def run_all(db, api_dir, run_root, mailboxes_root=None, sieve_root=None, domains
             "sync_status_counts": (syncing or {}).get("status_counts"),
         },
         "migration_ready": False,
+        "signed": manifest_key is not None,
     }
     write_private(manifest, run / "manifest.json")
+    if manifest_key is not None:
+        fd = os.open(run / "manifest.hmac", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            f.write(snapshot.sign(manifest_key, (run / "manifest.json").read_bytes()) + "\n")
     return run, manifest
 
 
@@ -156,18 +164,19 @@ def guide(input_fn=input):
 
 
 def _run_and_report(db, api, root, mail=None, sieve=None, domains=None, accounts=None, nextcloud=None,
-                    policy_path=None, inputs_path=None):
+                    policy_path=None, inputs_path=None, key_path=None):
     if not Path(db).is_file() or not Path(api).is_dir():
         print("Run failed: unavailable input.", file=sys.stderr)
         return 2
     try:
         policy, inputs = plan.load_policy(policy_path), plan.load_inputs(inputs_path)
+        key = snapshot.load_key(key_path) if key_path else None
     except (OSError, ValueError):
-        print("Run failed: invalid policy or inputs file.", file=sys.stderr)
+        print("Run failed: invalid policy, inputs or manifest key.", file=sys.stderr)
         return 2
     try:
         run, manifest = run_all(db, api, root, mail, sieve, domains, accounts, nextcloud_db=nextcloud,
-                                policy=policy, inputs=inputs)
+                                policy=policy, inputs=inputs, manifest_key=key)
     except PlanRefused as exc:
         print(f"Run refused: {exc}.", file=sys.stderr)
         return 3
@@ -202,6 +211,7 @@ def main(argv=None):
     r.add_argument("--nextcloud-db", type=Path, help="Optional Nextcloud owncloud.db snapshot")
     r.add_argument("--policy", type=Path, help="Private account policy JSON")
     r.add_argument("--inputs", type=Path, help="Private operator inputs JSON")
+    r.add_argument("--manifest-key", type=Path, help="Private HMAC key (>=32 bytes, mode 0600) to sign the manifest")
     sub.add_parser("guide", help="interactive guided run")
     sub.add_parser("version", help="print toolkit version")
     args = parser.parse_args(argv)
@@ -219,7 +229,7 @@ def main(argv=None):
         return 2
     return _run_and_report(args.db, args.api_dir, args.run_root, args.mailboxes_root,
                            args.sieve_root, args.domain, args.account, args.nextcloud_db,
-                           args.policy, args.inputs)
+                           args.policy, args.inputs, args.manifest_key)
 
 
 if __name__ == "__main__":
