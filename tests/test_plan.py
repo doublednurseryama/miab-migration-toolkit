@@ -98,6 +98,24 @@ class PlanTests(unittest.TestCase):
                                    "alpha@one.invalid|team@two.invalid"})
         self.assertEqual(plan["selection"]["domains"], ["two.invalid"])
 
+    def test_existing_alias_domain_requires_active_state(self):
+        record = {"alias_domain": "alias.invalid", "target_domain": "one.invalid"}
+        snapshot = self.api / "alias_domain_all.json"
+        for active, expected in ((1, "exists_skip"), ("1", "exists_skip"), (0, "conflict"),
+                                 (None, "conflict"), (2, "conflict")):
+            with self.subTest(active=active):
+                snapshot.write_text(json.dumps([dict(record, active=active)]))
+                action = self.by_object(build_plan(self.db, self.api))[
+                    "create_alias_domain", "alias.invalid"]
+                self.assertEqual(action["status"], expected)
+                checks = compat.report(self.db, self.api)["checks"]
+                check = next(item for item in checks if item["check"] == "domain_aliases")
+                self.assertEqual(check["matching_on_target"], int(expected == "exists_skip"))
+                self.assertEqual(check["conflicting_target"], int(expected == "conflict"))
+                if expected == "conflict":
+                    self.assertEqual(action["reason"], "alias_domain_active_state_differs")
+                    self.assertEqual(check["status"], "blocker")
+
     def test_account_selection(self):
         plan = build_plan(self.db, self.api, accounts=["bravo@one.invalid"])
         objects = {(a["op"], a["object"]) for a in plan["actions"]}

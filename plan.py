@@ -29,7 +29,7 @@ import compat
 from compat import MAILCOW_DOC_VERIFY
 from inventory import UnsupportedSchema, _domain, source_facts
 from policy import PolicyError, credential_plan, load_policy
-from target_inventory import ENDPOINTS, target_facts
+from target_inventory import ENDPOINTS, alias_domain_matches, target_facts
 
 PLAN_SCHEMA = 1
 MIB = 1024 ** 2
@@ -259,9 +259,13 @@ class Planner:
                                                       reason="target_domain_not_selected")
             req = domain_ids[target_dom]
             if existing is not None:
-                same = existing.get("target_domain") == target_dom
-                self.add("create_alias_domain", alias_dom, status="exists_skip" if same else "conflict",
-                         reason=None if same else "alias_domain_points_elsewhere_on_target")
+                if alias_domain_matches(existing, target_dom):
+                    self.add("create_alias_domain", alias_dom, status="exists_skip")
+                else:
+                    reason = ("alias_domain_points_elsewhere_on_target"
+                              if existing.get("target_domain") != target_dom
+                              else "alias_domain_active_state_differs")
+                    self.add("create_alias_domain", alias_dom, status="conflict", reason=reason)
             elif alias_dom in t_domains or alias_dom in needed:
                 self.add("create_alias_domain", alias_dom, status="conflict",
                          reason="alias_domain_name_is_a_mailbox_domain")
