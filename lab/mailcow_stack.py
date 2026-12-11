@@ -70,6 +70,10 @@ HASH_RE = re.compile(r"^\{SHA512-CRYPT\}\$6\$(rounds=\d+\$)?[./A-Za-z0-9]{1,16}\
 FETCH_FIELDS = "mailbox uid guid size.virtual flags hdr.message-id"
 
 
+class LabCommandError(RuntimeError):
+    pass
+
+
 class Lab:
     def __init__(self, workdir, report):
         self.work = Path(workdir)
@@ -98,8 +102,12 @@ class Lab:
         return ok
 
     def sh(self, *args, input_text=None, check=True, cwd=None):
-        return subprocess.run(args, input=input_text, capture_output=True, text=True, check=check,
-                              cwd=cwd or self.mc, timeout=1800)
+        r = subprocess.run(args, input=input_text, capture_output=True, text=True, check=False,
+                           cwd=cwd or self.mc, timeout=1800)
+        if check and r.returncode != 0:
+            tail = (r.stderr or r.stdout or "")[-1200:]
+            raise LabCommandError(f"{' '.join(args[:4])} exited {r.returncode}: {tail}")
+        return r
 
     def compose(self, *args, input_text=None, check=True):
         return self.sh("docker", "compose", *args, input_text=input_text, check=check)
@@ -127,13 +135,16 @@ class Lab:
             self.sh("git", "remote", "add", "origin", "https://github.com/mailcow/mailcow-dockerized.git")
             self.sh("git", "fetch", "-q", "--depth", "1", "origin", MAILCOW_COMMIT)
             self.sh("git", "checkout", "-q", "FETCH_HEAD")
-        env = dict(os.environ, MAILCOW_HOSTNAME=HOST, MAILCOW_TZ="UTC", SKIP_CLAMD="y")
-        subprocess.run(["./generate_config.sh", "--dev"], cwd=self.mc, env=env, input="y\n", text=True,
-                       capture_output=True, check=True, timeout=600)
+        # ENABLE_IPV6=false skips mailcow's IPv6/daemon.json configuration (runners have no IPv6).
+        env = dict(os.environ, MAILCOW_HOSTNAME=HOST, MAILCOW_TZ="UTC", SKIP_CLAMD="y", ENABLE_IPV6="false")
+        r = subprocess.run(["./generate_config.sh", "--dev"], cwd=self.mc, env=env, input="y\n", text=True,
+                           capture_output=True, timeout=600)
+        if r.returncode != 0 or not (self.mc / "mailcow.conf").exists():
+            raise LabCommandError(f"generate_config exited {r.returncode}: {(r.stderr or r.stdout)[-1200:]}")
         conf = (self.mc / "mailcow.conf").read_text()
         for key, value in {"SKIP_LETS_ENCRYPT": "y", "SKIP_IP_CHECK": "y", "SKIP_HTTP_VERIFICATION": "y",
                            "SKIP_FTS": "y", "SKIP_OLEFY": "y", "API_KEY": self.api_key,
-                           "API_ALLOW_FROM": "0.0.0.0/0,::/0"}.items():
+                           "API_ALLOW_FROM": "0.0.0.0/0,::/0", "ENABLE_IPV6": "false"}.items():
             conf = re.sub(rf"^#?\s*{key}=.*$", f"{key}={value}", conf, flags=re.M) if re.search(
                 rf"^#?\s*{key}=", conf, re.M) else conf + f"\n{key}={value}\n"
         (self.mc / "mailcow.conf").write_text(conf)
@@ -391,7 +402,7 @@ def main(argv=None):
             if steps[p]() is False and p == "1":
                 break
     except Exception as exc:  # noqa: BLE001 - recorded, run fails
-        lab.check("ERR", f"phase_exception_{type(exc).__name__}", False, message=lab.redact(str(exc))[:300])
+        lab.check("ERR", f"phase_exception_{type(exc).__name__}", False, message=lab.redact(str(exc))[:1500])
     checks = report.get("checks", [])
     report["passed"] = sum(c["pass"] for c in checks)
     report["failed"] = sum(not c["pass"] for c in checks)
