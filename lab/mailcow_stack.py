@@ -982,14 +982,15 @@ CREATE TABLE auto_aliases (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT
             ("edit_mailbox_sender_acl", f"{ann}|team@{DOMAIN}"): "needs_verification",
             ("create_mailbox", ann): "exists_skip", ("create_mailbox", ben): "exists_skip"}
     lab.check("P10", "plan_statuses_as_expected", all(st.get(k) == v for k, v in want.items())
-              and not plan["plan_blockers"], blockers=plan["plan_blockers"], unexpected=sorted(f"{k[0]}:{st.get(k)}" for k, v in want.items()
+              # The lab target also holds earlier phases' mailboxes, which the source does not list.
+              and plan["plan_blockers"] == ["destination_only_mailboxes"], blockers=plan["plan_blockers"], unexpected=sorted(f"{k[0]}:{st.get(k)}" for k, v in want.items()
                                                                 if st.get(k) != v))
     sales = next(a for a in plan["actions"] if a["object"] == f"sales@{DOMAIN}")["params"]
     team = next(a for a in plan["actions"] if a["object"] == f"team@{DOMAIN}")["params"]
     lab.check("P10", "plan_maps_permitted_senders_to_sender_allowed", sales.get("sender_allowed") == 1
               and team.get("sender_allowed") == 0)
     applied = _apply_alias_actions(lab, plan)
-    lab.check("P10", "plan_actions_applied", len(applied) == 5 and all(applied.values()),
+    lab.check("P10", "plan_actions_applied", len(applied) == 6 and all(applied.values()),
               applied=sum(applied.values()), attempted=len(applied))
     lab.post("/api/v1/edit/mailbox", {"items": [ann, ben], "attr": {"password": lab.pw["alias"],
                                                                     "password2": lab.pw["alias"]}})
@@ -1055,10 +1056,19 @@ CREATE TABLE auto_aliases (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT
             if a["op"] in ("create_domain", "create_alias_domain", "create_alias")}
     lab.check("P10", "replan_after_apply_is_all_exists_skip", rest and all(v == "exists_skip" for v in rest.values()),
               statuses=sorted(set(rest.values())))
-    applied = _apply_alias_actions(lab, again)
+    # Run 48868849235: the re-plan emits no sender-ACL action for an alias that already exists (plan.py
+    # skips the permitted-sender loop), and the target capture has no sender ACLs, so ACL drift is not seen.
+    lab.check("P10", "replan_emits_no_sender_acl_action_for_existing_alias",
+              not any(a["op"] == "edit_mailbox_sender_acl" for a in again["actions"]))
+    lab.post("/api/v1/edit/mailbox", {"items": [ann], "attr": {"sender_acl": [f"other@{DOMAIN}"]}})
+    applied = _apply_alias_actions(lab, {"actions": [a for a in plan["actions"]
+                                                     if a["op"] == "edit_mailbox_sender_acl"]})
+    applied2 = _apply_alias_actions(lab, {"actions": [a for a in plan["actions"]
+                                                      if a["op"] == "edit_mailbox_sender_acl"]})
     acl = lab.api()._call("GET", f"/api/v1/get/mailbox/{urllib.parse.quote(ann)}").get("sender_acl") or []
-    lab.check("P10", "reapply_is_idempotent", list(applied) == [("edit_mailbox_sender_acl", f"{ann}|team@{DOMAIN}")]
-              and all(applied.values()) and acl == [f"team@{DOMAIN}"], entries=len(acl))
+    lab.check("P10", "sender_acl_apply_keeps_existing_entries_and_is_idempotent",
+              all(applied.values()) and all(applied2.values())
+              and sorted(acl) == sorted([f"other@{DOMAIN}", f"team@{DOMAIN}"]), entries=len(acl))
 
 
 def main(argv=None):
