@@ -78,6 +78,34 @@ import hash_import  # noqa: E402
 
 HOST = "mail.lab.test"
 DOMAIN = "lab.test"
+
+
+class LabWebRedirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self):
+        self.hops = []
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        destination = urllib.parse.urlsplit(newurl)
+        if destination.scheme != "https" or destination.netloc != HOST:
+            raise ValueError("redirect left the disposable HTTPS lab")
+        self.hops.append((urllib.parse.urlsplit(req.full_url).path, destination.path))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def web_csrf(html):
+    match = re.search(r"csrf_token\W{1,6}([0-9a-f]{64})", html)
+    return match.group(1) if match else ""
+
+
+def sogo_web_result(user, status, url, content_type, hops):
+    if ("/sogo-auth.php", "/") in hops:
+        return "refused", "mailcow declined the SSO handoff"
+    path = urllib.parse.unquote(urllib.parse.urlsplit(url).path)
+    view = path.removeprefix(f"/SOGo/so/{user}/").split("/", 1)[0]
+    if (("/sogo-auth.php", "/SOGo/so/") in hops and status == 200 and content_type == "text/html"
+            and view in ("Mail", "Calendar", "Contacts")):
+        return "ok", "authenticated SOGo module loaded"
+    return "error", "unexpected SOGo web response"
 FETCH_FIELDS = "mailbox uid guid size.virtual flags hdr.message-id"
 
 
@@ -439,6 +467,29 @@ class Lab:
             return "refused", detail
         return "error", detail
 
+    def sogo_web(self, user, password):
+        """Follow mailcow's web SSO handoff using a new synthetic browser session."""
+        redirect = LabWebRedirect()
+        try:
+            opener = urllib.request.build_opener(redirect, urllib.request.ProxyHandler({}),
+                                                 urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+                                                 urllib.request.HTTPSHandler(context=self.tls()))
+            root = f"https://{HOST}/"
+            with opener.open(root, timeout=20) as response:
+                csrf = web_csrf(response.read(1024 * 1024).decode("utf-8", "replace"))
+            if not csrf:
+                return "error", "mailcow login token missing"
+            data = urllib.parse.urlencode({"login_user": user, "pass_user": password, "csrf_token": csrf}).encode()
+            with opener.open(root, data=data, timeout=20) as response:
+                if response.status != 200:
+                    return "error", "unexpected mailcow login response"
+            route = "sogo-auth.php?" + urllib.parse.urlencode({"login": user})
+            with opener.open(root + route, timeout=20) as response:
+                return sogo_web_result(user, response.status, response.geturl(), response.headers.get_content_type(),
+                                       redirect.hops)
+        except (OSError, ValueError) as exc:
+            return "error", type(exc).__name__
+
     def expect(self, phase, name, probe, user, password, want):
         outcome, detail = probe(user, password)
         return self.check(phase, name, outcome == want, outcome=outcome, detail=self.redact(detail))
@@ -457,6 +508,9 @@ class Lab:
         self.expect("P4", "preserved_hash_smtp", self.smtp, o, self.pw["open"], "ok")
         self.expect("P4", "preserved_hash_pop3", self.pop3, o, self.pw["open"], "ok")
         self.expect("P4", "preserved_hash_dav", self.dav, o, self.pw["open"], "ok")
+        self.expect("P4", "preserved_hash_sogo_web", self.sogo_web, o, self.pw["open"], "ok")
+        self.expect("P4", "wrong_password_sogo_web_refused", self.sogo_web, o, self.pw["wrong"], "refused")
+        self.expect("P4", "forced_change_blocks_sogo_web", self.sogo_web, g, self.pw["gated"], "refused")
         self.expect("P4", "wrong_password_imap_refused", self.imap, o, self.pw["wrong"], "refused")
         self.expect("P4", "temporary_api_password_replaced", self.imap, o, self.pw["temp"], "refused")
         for proto, fn in (("imap", self.imap), ("pop3", self.pop3), ("smtp", self.smtp), ("dav", self.dav)):
@@ -474,13 +528,9 @@ class Lab:
             with opener.open(f"https://{HOST}{path}", data=body, timeout=30) as r:
                 return r.status, r.read().decode("utf-8", "replace")
 
-        def token(html):
-            m = re.search(r"csrf_token\W{1,6}([0-9a-f]{64})", html)
-            return m.group(1) if m else ""
-
         _, html = page("/")
         _, html = page("/", {"login_user": f"gated@{DOMAIN}", "pass_user": self.pw["gated"],
-                             "csrf_token": token(html)})
+                             "csrf_token": web_csrf(html)})
         try:
             status, held = page("/api/v1/get/mailbox/all")
             api_held = "pending account setup" in held
@@ -491,7 +541,7 @@ class Lab:
         attr = json.dumps({"user_old_pass": self.pw["gated"], "user_new_pass": self.pw["new"],
                            "user_new_pass2": self.pw["new"]})
         try:
-            _, out = page("/api/v1/edit/self", {"attr": attr, "csrf_token": token(html)})
+            _, out = page("/api/v1/edit/self", {"attr": attr, "csrf_token": web_csrf(html)})
             changed = '"success"' in out
         except urllib.error.HTTPError:
             changed = False
@@ -523,6 +573,8 @@ class Lab:
         self.expect("P6", "new_password_smtp", self.smtp, g, self.pw["new"], "ok")
         self.expect("P6", "new_password_pop3", self.pop3, g, self.pw["new"], "ok")
         self.expect("P6", "new_password_dav", self.dav, g, self.pw["new"], "ok")
+        self.expect("P6", "new_password_sogo_web", self.sogo_web, g, self.pw["new"], "ok")
+        self.expect("P6", "old_password_refused_sogo_web", self.sogo_web, g, self.pw["gated"], "refused")
         shutil.rmtree(tmp, ignore_errors=True)
 
     # ---- P7 ------------------------------------------------------------
@@ -658,6 +710,8 @@ def _p8(lab):
     for proto, fn in (("imap", lab.imap), ("pop3", lab.pop3), ("smtp", lab.smtp), ("dav", lab.dav)):
         lab.expect("P8", f"after_flush_new_password_refused_{proto}", fn, g, lab.pw["new"], "refused")
     lab.expect("P8", "source_password_gated_again_imap", lab.imap, g, lab.pw["gated"], "refused")
+    lab.expect("P8", "rollback_new_password_refused_sogo_web", lab.sogo_web, g, lab.pw["new"], "refused")
+    lab.expect("P8", "rollback_forced_change_blocks_sogo_web", lab.sogo_web, g, lab.pw["gated"], "refused")
     state, _ = lab.api().mailbox(g)
     lab.check("P8", "forced_change_and_gate_restored", state["force_pw_update"] == "1"
               and all(state[p] == "0" for p in GATED_PROTOCOLS))

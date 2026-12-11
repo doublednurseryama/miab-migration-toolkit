@@ -2,14 +2,35 @@
 from pathlib import Path
 import tempfile
 import unittest
+from urllib.request import Request
 
 from hash_import import HASH_PATTERNS
-from lab.mailcow_stack import HOST, Lab
+from lab.mailcow_stack import HOST, Lab, LabWebRedirect, sogo_web_result
 
 HASH_RE = HASH_PATTERNS["SHA512-CRYPT"]
 
 
 class HarnessTests(unittest.TestCase):
+    def test_sogo_success_requires_authenticated_module_for_expected_user(self):
+        user = "account@example.invalid"
+        root = f"https://{HOST}"
+        authorized = [("/sogo-auth.php", "/SOGo/so/")]
+        for path, hops, outcome in (
+            ("/SOGo/so/account%40example.invalid/Mail", authorized, "ok"),
+            ("/SOGo/so/another%40example.invalid/Mail", authorized, "error"),
+            ("/SOGo/", authorized, "error"),
+            ("/SOGo/so/account%40example.invalid/Mail", [], "error"),
+            ("/", [("/sogo-auth.php", "/")], "refused"),
+        ):
+            with self.subTest(path=path, hops=hops):
+                self.assertEqual(sogo_web_result(user, 200, root + path, "text/html", hops)[0], outcome)
+
+    def test_sogo_redirect_refuses_foreign_origin(self):
+        handler = LabWebRedirect()
+        for url in ("http://" + HOST, "https://elsewhere.example.invalid"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                handler.redirect_request(Request(f"https://{HOST}/"), None, 302, "", {}, url)
+
     def test_hash_pattern_is_the_sql_guard(self):
         good = "{SHA512-CRYPT}$6$abcdefgh$" + "A" * 86
         self.assertTrue(HASH_RE.fullmatch(good))

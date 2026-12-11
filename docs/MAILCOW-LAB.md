@@ -38,8 +38,12 @@ The credential review branch binds SQL and Dovecot operations to the local Docke
 
 Run 48877328970 at `8e19703` passed 70/70 on the hardened code, including interrupted rollback recovery and the empty-session kick outcome.
 
+- Run 48878482507 at `10bd9b9` passed 77/77, adding ManageSieve STARTTLS authentication across the credential lifecycle.
+- Run 48878730048 at `170b009` passed 77/77, adding authenticated ActiveSync OPTIONS negotiation and explicit password denials. ActiveSync synchronization remains outside these checks.
+- The SOGo web follow-up tests the mailcow session handoff and a user-specific web module. Its hosted result is tracked separately.
+
 ## Not covered by this lab
 
-- ManageSieve, ActiveSync (EAS) and SOGo web login with a preserved hash.
+- ActiveSync synchronization and integrated SOGo web SSO evidence for the new probe until its hosted run completes.
 - The dsync wrapper over SSH, alias-domain equivalence, and app passwords.
 - Real MIAB data, real backups, remote backends, production sizes and timing.
