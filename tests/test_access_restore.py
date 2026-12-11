@@ -106,6 +106,8 @@ class AccessRestoreTests(unittest.TestCase):
         for post in FakeMailcow.posts:
             self.assertEqual(set(post["attr"]), set(GATED_PROTOCOLS))  # never protocol_access or active
         self.assertEqual(FakeMailcow.boxes["parked@one.invalid"]["active"], "2")
+        self.assertIn("auth cache flush", r["follow_up"])
+        self.assertIn("auth cache flush", self.receipts()[0]["follow_up"])
         self.assertEqual(FakeMailcow.boxes["bravo@one.invalid"]["attributes"]["dav_access"], "1")
         rec = self.receipts()[0]
         self.assertEqual(stat.S_IMODE(os.stat(next((self.dir / "r").glob("access-restore-*"))).st_mode), 0o600)

@@ -42,6 +42,11 @@ from policy import GATED_PROTOCOLS
 LAB_SUFFIXES = (".test", ".invalid", ".example", ".localhost")
 WATCHED = ("active", "sogo_access", "force_pw_update") + GATED_PROTOCOLS
 MAX_BYTES = 4 * 1024 * 1024
+# mailcow's Dovecot caches auth results by service, user and password (cache_key=%s:%u:%w;
+# auth_cache_ttl 300 s, negative 60 s; source-read @ 4721f2e). Denials cached while gated can delay a
+# release for up to 60 s; after any re-gating or credential rollback a cached SUCCESS can keep an old
+# password working for up to 300 s. Flush after every gate or credential change.
+FOLLOW_UP = "flush the Dovecot auth cache: docker compose exec dovecot-mailcow doveadm auth cache flush"
 
 
 class RestoreError(Exception):
@@ -131,7 +136,7 @@ def run(api, proposals, receipt_dir, execute=False, now=None):
         raise RestoreError("another access restore is running")
     stamp = (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
     receipt = {"schema_version": 1, "scope": "access-restore", "executed": execute, "started": stamp,
-               "accounts": [], "stopped_early": False}
+               "accounts": [], "stopped_early": False, "follow_up": FOLLOW_UP}
     counts = {}
     try:
         for address, protos in proposals:
@@ -173,7 +178,7 @@ def run(api, proposals, receipt_dir, execute=False, now=None):
         lock.close()
     return {"schema_version": 1, "scope": "access-restore", "executed": execute,
             "proposals": len(proposals), "result_counts": counts, "stopped_early": receipt["stopped_early"],
-            "migration_ready": False}
+            "follow_up": FOLLOW_UP if counts.get("enabled_verified") else None, "migration_ready": False}
 
 
 def main(argv=None):
