@@ -6,8 +6,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
+import compat
 from plan import MIB
+from policy import load_policy
 from sync_plan import build_sync_plan, summary
 import synthetic
 
@@ -47,6 +50,23 @@ class SyncPlanTests(unittest.TestCase):
 
     def items(self, plan):
         return {i["account"]: i for i in plan["accounts"]}
+
+    @mock.patch.object(compat, "VERIFIED_IMPORT_SCHEMES", frozenset({"SHA512-CRYPT"}))
+    def test_new_domain_needs_the_same_inputs_as_the_provisioning_plan(self):
+        # Rehearsal run 48878893116: without operator inputs a new domain is needs_decision, so every
+        # account on it was blocked in the sync plan while the provisioning plan (with inputs) was fine.
+        db = synthetic.make_miab(self.dir / "new.sqlite", users=[
+            ("zed@two.invalid", "{SHA512-CRYPT}$6$synthsalt$synthhash", "", "500M")], aliases=[], auto=[], mfa=[])
+        maildir(self.mail / "two.invalid" / "zed")
+        inputs = {"domains": {"two.invalid": {"maxquota_mib": 1024, "defquota_mib": 256, "quota_mib": 4096,
+                                              "mailboxes": 10, "aliases": 10}}, "sender_acl_remove": []}
+        without = self.items(build_sync_plan(db, self.api, self.mail, domains=["two.invalid"]))["zed@two.invalid"]
+        self.assertEqual((without["status"], without["reasons"]), ("blocked", ["target_mailbox_not_ready"]))
+        with_inputs = self.items(build_sync_plan(db, self.api, self.mail, domains=["two.invalid"], inputs=inputs,
+                                                 policy=load_policy()))["zed@two.invalid"]
+        self.assertEqual((with_inputs["status"], with_inputs["phases"][0]["method"]),
+                         ("ready_for_review", "dsync_backup"))
+        self.assertEqual(with_inputs["phases"][0]["transport"], "ssh-dsync-push")
 
     def test_methods_and_guards(self):
         plan = build_sync_plan(self.db, self.api, self.mail)

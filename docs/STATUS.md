@@ -52,9 +52,18 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
 
 ## Next authorized task
 
-1. Done: isolated mailcow integration lab, 37/37 (docs/MAILCOW-LAB.md). Next lab additions: rollback, hash rewrite after a change, ManageSieve, EAS, SOGo web login, and the dsync wrapper over SSH.
-2. Done: CI runs the Duplicity lab and Python 3.14 (PR #15).
-3. Owner decisions (gate G5): sync profile, credential strategy, Nextcloud authentication path, rollback plan, backup restore verification.
+1. Done (synthetic lab, PRs #18–#23, drafts awaiting owner merge approval):
+   - ManageSieve, EAS and SOGo web (task 3);
+   - native dsync over SSH, push default (task 4);
+   - alias and domain-alias migration (task 5);
+   - send-as drift and the webmail staging lock (redirect-only);
+   - access-control semantics, Account Platform F1–F3 (task 6);
+   - complete automated rehearsal with interruption and transport-failure recovery (task 7; docs/MAILCOW-LAB.md P13).
+2. Owner decisions:
+   - merge order #18 → #23;
+   - whether a strict webmail lock is needed (mailcow-side change);
+   - gate G5 items (credential method per account class, Nextcloud authentication path, rollback plan, backup restore verification).
+3. Still not built: a toolkit apply step (the lab uses a harness), Sieve import execution, Nextcloud migration, and a reverse sync for rollback after cutover.
 4. Read-only `miabmig discover` on the real servers only with explicit approval.
 
 No write operations against real systems before the lab results are reviewed.

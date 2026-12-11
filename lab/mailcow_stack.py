@@ -62,6 +62,10 @@ mail.lab.test (127.0.0.1 via /etc/hosts), then proves end to end:
       omitted, activated when sent as 1; after suspension a cached IMAP
       login keeps working until the auth cache is flushed, while DAV/EAS
       (no Dovecot cache) are refused at once
+  P13 (phase key "D") complete automated migration rehearsal and recovery
+      tests (lab/rehearsal.py): planners -> apply -> push sync over SSH with
+      the toolkit's templates -> interruption and transport-failure recovery
+      -> cutover and final sync -> credential release -> aliases
 
 Every password is random per run and never printed. The report (JSON) has
 results only. Needs root (Docker), git, Duplicity and GnuPG. Never point it
@@ -286,6 +290,22 @@ class Lab:
                    and state["force_pw_update"] == "1")
 
     # ---- P3 ------------------------------------------------------------
+    def sql_now(self):
+        """mailcow database time (the reference for passwd_update)."""
+        return hash_import.ComposeTarget(self.mc).sql("SELECT NOW();\n")[0]
+
+    def ui_change(self, user, old, new):
+        """The user's own password change through the mailcow UI (CSRF-aware session)."""
+        page, token, login = self.web()
+        login(user, old)
+        _, html = page("/user")
+        attr = json.dumps({"user_old_pass": old, "user_new_pass": new, "user_new_pass2": new})
+        try:
+            _, out = page("/api/v1/edit/self", {"attr": attr, "csrf_token": token(html)})
+            return '"success"' in out
+        except urllib.error.HTTPError:
+            return False
+
     def miab_hash(self, password):
         crypt = subprocess.run(["openssl", "passwd", "-6", "-stdin"], input=password + "\n",
                                capture_output=True, text=True, check=True).stdout.strip()
@@ -1359,11 +1379,16 @@ def _p12(lab):
     lab.expect("P12", "suspended_eas_refused_no_dovecot_cache", lab.eas, u, pw, "refused")
 
 
+def _p13(lab):
+    from lab import rehearsal
+    rehearsal.run(lab, FETCH_FIELDS, HOST, DOMAIN)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--workdir", required=True, type=Path)
     parser.add_argument("--report", required=True, type=Path)
-    parser.add_argument("--phases", default="123456789ABC")
+    parser.add_argument("--phases", default="123456789ABCD")
     args = parser.parse_args(argv)
     if os.geteuid() != 0:
         print("Run as root on a disposable runner or VM.", file=sys.stderr)
@@ -1372,7 +1397,7 @@ def main(argv=None):
     lab = Lab(args.workdir, report)
     steps = {"1": lab.up, "2": lab.provision, "3": lab.preserve_hashes, "4": lab.login_matrix,
              "5": lab.forced_change, "6": lab.release, "7": lab.backup_import,
-             "8": lambda: _p8(lab), "9": lambda: _p9(lab), "A": lambda: _p10(lab), "B": lambda: _p11(lab), "C": lambda: _p12(lab)}
+             "8": lambda: _p8(lab), "9": lambda: _p9(lab), "A": lambda: _p10(lab), "B": lambda: _p11(lab), "C": lambda: _p12(lab), "D": lambda: _p13(lab)}
     try:
         for p in args.phases:
             if steps[p]() is False and p == "1":

@@ -26,7 +26,8 @@ import sys
 
 from compat import compare
 from inventory import UnsupportedSchema, source_facts
-from plan import MIB, PlanRefused, Planner, _snapshot_fingerprints, write_private
+from plan import MIB, InputError, PlanRefused, Planner, _snapshot_fingerprints, load_inputs, write_private
+from policy import PolicyError, load_policy
 from storage_inventory import sieve_account_facts, storage_facts
 from target_inventory import target_facts
 
@@ -189,13 +190,16 @@ def plan_account(user, action, tgt_mailbox, storage, sieve=None, transport=DEFAU
 
 
 def build_sync_plan(db, api_dir, mailboxes_root, domains=None, accounts=None, now=None, sieve_root=None,
-                    transport=DEFAULT_TRANSPORT):
+                    transport=DEFAULT_TRANSPORT, policy=None, inputs=None):
+    """Per-account sync phases. Pass the same policy and operator inputs as the provisioning plan:
+    without the inputs a new domain is needs_decision and every account on it is blocked
+    (rehearsal run 48878893116)."""
     if transport not in PROFILES:
         raise ValueError("unknown migration profile")
     src, tgt = source_facts(db), target_facts(api_dir)
     storage = storage_facts(mailboxes_root)
     sieve = sieve_account_facts(sieve_root) if sieve_root is not None else None
-    planner = Planner(src, tgt, domains, accounts)
+    planner = Planner(src, tgt, domains, accounts, policy, inputs)
     actions = planner.build()
     by_obj = {a["object"]: a for a in actions if a["op"] == "create_mailbox"}
     items = [plan_account(u, by_obj.get(u), (tgt["mailboxes"] or {}).get(u), storage, sieve, transport)
@@ -259,19 +263,25 @@ def main(argv=None):
                              "inside the target Dovecot), staged-maildir (fallback), backup-restore (all "
                              "phases from Duplicity restores), hybrid-push or hybrid (restore preseed, "
                              "SSH catch-up by push or pull)")
+    parser.add_argument("--policy", type=Path, help="Private account policy JSON (as for plan)")
+    parser.add_argument("--inputs", type=Path, help="Private operator inputs JSON (as for plan)")
     args = parser.parse_args(argv)
     if not args.api_dir.is_dir():
         print("Sync plan failed: snapshot directory unavailable.", file=sys.stderr)
         return 2
     try:
         plan = build_sync_plan(args.db, args.api_dir, args.mailboxes_root, args.domain, args.account,
-                               sieve_root=args.sieve_root, transport=args.transport)
+                               sieve_root=args.sieve_root, transport=args.transport,
+                               policy=load_policy(args.policy), inputs=load_inputs(args.inputs))
         write_private(plan, args.out)
     except PlanRefused as exc:
         print(f"Sync plan refused: {exc}.", file=sys.stderr)
         return 3
     except FileExistsError:
         print("Sync plan refused: output file already exists.", file=sys.stderr)
+        return 3
+    except (PolicyError, InputError, json.JSONDecodeError) as exc:
+        print(f"Sync plan refused: invalid policy or inputs ({type(exc).__name__}).", file=sys.stderr)
         return 3
     except (OSError, sqlite3.Error, UnsupportedSchema):
         print("Sync plan failed: unavailable input/output or unsupported schema.", file=sys.stderr)
