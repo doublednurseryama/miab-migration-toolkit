@@ -1,8 +1,10 @@
-# Current status — 2026-12-10 (session 3)
+# Current status — 2026-12-11 (session 4)
 
 Development authorized; production migration not authorized. No actual MIAB or mailcow instance tested. No release or deployment.
 
 ## Implemented (synthetic evidence only)
+
+- Assessment follow-up 5: environment discovery. `discover.py` (`miabmig discover --role source|target`, read-only, run on the host as root or against a mounted copy with `--root`) reads fixed files and runs allowlisted version commands (no shell, timeout): OS id/version, Dovecot, `doveadm pw -l` schemes, Postfix, Duplicity, MIAB version tag (`git describe`) and migration id, presence of users.sqlite/Nextcloud DB, backup target *type* and `min_age_in_days`, `secret_key.txt` presence/mode/owner (never opened), local Duplicity chain from names; target: mailcow presence/tag, Docker/Compose. Never emits host names, addresses, STORAGE_ROOT, backup URLs or credentials; untrusted version text becomes `unrecognized`. `assess()` gives compat-style checks; `run --source-discovery/--target-discovery` adds `environment_report.json`; new gate **G0 environment known** (both roles present, no blocker/unknown/action_required/decision_required — e.g. Dovecot outside the lab-tested 2.3 series, or a key file readable by others).
 
 - `inventory.py` — aggregate source inventory (schema v2). Adds quota classes (unlimited / megabytes / gigabytes / bare bytes / invalid), alias classes (address, catch-all, domain alias, multi-target domain alias, multi-destination, empty destination, permitted senders), auto_aliases counts, alias sources shadowing users, admin count, allowlisted MFA type counts, distinct domain counts and optional archived-mailbox count from a mailboxes directory. v1 keys retained.
 - `target_inventory.py` — offline aggregate mailcow inventory from saved read-only API responses (version, domains, mailboxes, aliases, alias domains). Handles `{}` as empty, absent files, malformed JSON, malformed/duplicate records and missing fields.
@@ -27,7 +29,7 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
 
 ## Evidence
 
-- 94 tests. 88 unit tests pass on Python 3.10.20, 3.11.18, 3.12.3 and 3.13.18 (synthetic). 6 integration tests pass against a real, isolated Dovecot 2.3.21 (`sudo MIAB_LAB_DOVECOT=1 python3 -m unittest tests.test_lab_dovecot -v`).
+- 104 tests. 98 unit tests pass on Python 3.10, 3.11, 3.12, 3.13 and 3.14 (synthetic; session 4 re-ran the session 3 suite independently first: 94/94, 6 lab skipped without root). 6 integration tests pass against a real, isolated Dovecot 2.3.21 (`sudo MIAB_LAB_DOVECOT=1 python3 -m unittest tests.test_lab_dovecot -v`).
 - GitHub Actions: unit tests on 3.10/3.12/3.13, a packaging smoke test, and the `lab-dovecot` job on Ubuntu 24.04 (Dovecot 2.3).
 - No live MIAB, mailcow or Nextcloud evidence. No production access and no real data.
 
@@ -35,7 +37,7 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
 
 - No apply step, no sync execution, and no live API client beyond read-only `capture`. No Sieve import execution and no Nextcloud migration.
 - Not yet lab-tested on mailcow: MySQL passdb hash verification, SOGo, `force_pw_update` and protocol gating, `add/mailbox` field behaviour, alias-domain equivalence with MIAB `@a -> @b`, and the dsync container wrapper. `VERIFIED_IMPORT_SCHEMES` stays empty until then.
-- Real MIAB and mailcow versions and environment are not yet discovered.
+- Real MIAB and mailcow versions and environment are not yet discovered: `miabmig discover` is ready but has run only on synthetic trees.
 - Status thresholds (capture window 300 s, skew 900 s, near-quota 90 %) are proposals for review.
 
 ## Next authorized task
@@ -43,7 +45,7 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
 1. Owner review of consolidated PR #13 (supersedes #2–#12); merge only with explicit approval.
 2. Owner decisions (recorded for gate G5): sync profile (`ssh-dsync` / `hybrid` / `backup-restore` / `staged-maildir`), credential strategy, Nextcloud authentication path, rollback plan, and backup restore verification.
 3. With approval: an isolated mailcow lab at the planned version, synthetic accounts only. Verify the credential lab test (docs/CREDENTIALS.md), `force_pw_update` and protocol gating, the dsync container wrapper and SSH forced command, the API field semantics, and a test restore from a synthetic Duplicity chain. Record the results, then update `VERIFIED_IMPORT_SCHEMES` with a citation.
-4. Version and environment discovery on the real servers only with explicit approval (read-only).
+4. Version and environment discovery on the real servers only with explicit approval: `miabmig discover --role source` / `--role target` (read-only; output reviewed before it leaves the host).
 
 No write operations against real systems before the lab results are reviewed.
 

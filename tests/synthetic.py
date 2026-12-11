@@ -101,3 +101,32 @@ def make_target(directory, overrides=None, omit=()):
         text = payload if isinstance(payload, str) else json.dumps(payload)
         (directory / name).write_text(text)
     return directory
+
+
+# Clean environment discoveries as `discover.py` would print them on lab-tested hosts.
+SOURCE_DISCOVERY = {
+    "schema_version": 1, "scope": "source-environment", "role": "source",
+    "os": {"id": "ubuntu", "version_id": "22.04"},
+    "tools": {"dovecot": "2.3.16", "doveadm_pw_schemes": ["PLAIN", "SHA512-CRYPT"], "postfix": "3.6.4",
+              "duplicity": "0.8.22"},
+    "miab": {"conf_present": True, "storage_root_is_default": True, "version": "v71", "migration_id": 68,
+             "users_sqlite_present": True, "nextcloud_db_present": False},
+    "backup": {"target_type": "s3", "min_age_in_days": 3,
+               "secret_key": {"present": True, "mode": "0o600", "group_or_other_access": False,
+                              "owner_is_root": True}},
+    "migration_ready": False,
+}
+TARGET_DISCOVERY = {
+    "schema_version": 1, "scope": "target-environment", "role": "target",
+    "os": {"id": "debian", "version_id": "12"}, "tools": {"docker": "27.3.1", "docker_compose": "2.29.7"},
+    "mailcow": {"present": True, "version": "2026-11"}, "migration_ready": False,
+}
+
+
+def write_discoveries(directory):
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    src, tgt = directory / "source_discovery.json", directory / "target_discovery.json"
+    src.write_text(json.dumps(SOURCE_DISCOVERY))
+    tgt.write_text(json.dumps(TARGET_DISCOVERY))
+    return src, tgt

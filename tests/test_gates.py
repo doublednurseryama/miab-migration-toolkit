@@ -30,6 +30,8 @@ def fake_run(path, files):
 
 
 CLEAN = {
+    "environment_report.json": {"source": {"checks": [{"check": "a", "status": "ok"}]},
+                                "target": {"checks": [{"check": "b", "status": "info"}]}},
     "target_inventory.json": {"endpoint_status": {"version": "ok", "domains": "ok"}},
     "compat_report.json": {"checks": [{"check": "x", "status": "ok"}, {"check": "y", "status": "info"}]},
     "provisioning_plan.json": {"action_counts": {"create_mailbox": {"proposed": 2, "needs_verification": 0}},
@@ -56,7 +58,7 @@ class GateTests(unittest.TestCase):
         run = fake_run(self.dir / "run", CLEAN)
         r = evaluate(run, self.decisions, self.verify, message_details=self.messages)
         self.assertEqual({g["status"] for g in r["gates"]}, {"pass"})
-        self.assertEqual(len(r["gates"]), 7)
+        self.assertEqual(len(r["gates"]), 8)
         self.assertEqual(evaluate(run, self.decisions, self.verify)["overall"], "no_go")
         self.assertEqual(r["overall"], "go_pending_human_approval")
         self.assertTrue(r["human_approval_required"])
@@ -96,6 +98,18 @@ class GateTests(unittest.TestCase):
         text = json.dumps(r)
         for sentinel in synthetic.SENTINELS:
             self.assertNotIn(sentinel, text)
+
+    def test_environment_gate(self):
+        g = lambda files: {x["gate"]: x for x in evaluate(fake_run(self.dir / str(len(files)) / "r", files))["gates"]}
+        absent = g({k: v for k, v in CLEAN.items() if k != "environment_report.json"})
+        self.assertEqual(absent["G0_environment_known"]["status"], "not_evaluated")
+        one_role = dict(CLEAN, **{"environment_report.json": {"source": CLEAN["environment_report.json"]["source"]}})
+        r = g(one_role)["G0_environment_known"]
+        self.assertEqual((r["status"], r["roles_missing"]), ("fail", ["target"]))
+        bad = {"source": {"checks": [{"check": "source_dovecot_version", "status": "action_required"}]},
+               "target": {"checks": []}}
+        r = g(dict(CLEAN, **{"environment_report.json": bad, "x.json": {}}))["G0_environment_known"]
+        self.assertEqual(r["open_checks"], ["source:source_dovecot_version"])
 
     def test_cli_codes(self):
         run = fake_run(self.dir / "run", CLEAN)

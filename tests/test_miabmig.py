@@ -33,17 +33,22 @@ class CliTests(unittest.TestCase):
         self.runs = self.dir / "runs"
 
     def test_run_all_private_outputs(self):
-        run, manifest = miabmig.run_all(self.db, self.api, self.runs, self.mail, now=NOW)
+        src, tgt = synthetic.write_discoveries(self.dir / "disc")
+        run, manifest = miabmig.run_all(self.db, self.api, self.runs, self.mail, now=NOW,
+                                        source_discovery=src, target_discovery=tgt)
         self.assertEqual(run.name, "run-20261210T120000Z")
         self.assertEqual(stat.S_IMODE(os.stat(run).st_mode), 0o700)
         expected = {"source_inventory.json", "target_inventory.json", "storage_inventory.json",
-                    "compat_report.json", "provisioning_plan.json", "sync_plan.json", "manifest.json"}
+                    "compat_report.json", "provisioning_plan.json", "sync_plan.json", "environment_report.json",
+                    "manifest.json"}
         self.assertEqual({p.name for p in run.iterdir()}, expected)
         for p in run.iterdir():
             self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600, p.name)
         self.assertTrue(all(s["result"] == "ok" for s in manifest["steps"]))
         self.assertEqual(set(manifest["outputs"]), expected - {"manifest.json"})
         self.assertIn("destination_only_mailboxes", manifest["headline"]["plan_blockers"])
+        self.assertEqual(manifest["headline"]["environment_status_totals"]["target"], {"info": 2})
+        self.assertEqual(len(manifest["inputs"]["discovery"]["source"]), 64)
         self.assertFalse(manifest["migration_ready"])
         manifest_text = json.dumps(manifest)
         for sentinel in synthetic.SENTINELS:
@@ -54,7 +59,7 @@ class CliTests(unittest.TestCase):
     def test_skips_without_mailboxes(self):
         run, manifest = miabmig.run_all(self.db, self.api, self.runs, now=NOW)
         skipped = {s["step"] for s in manifest["steps"] if s["result"] == "skipped"}
-        self.assertEqual(skipped, {"storage_inventory", "sync_plan"})
+        self.assertEqual(skipped, {"storage_inventory", "sync_plan", "environment_assessment"})
         self.assertFalse((run / "sync_plan.json").exists())
 
     def test_refuses_git_worktree(self):

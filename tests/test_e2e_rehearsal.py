@@ -65,7 +65,9 @@ class RehearsalTests(unittest.TestCase):
                                                   "date": "2026-12-10"} for k in gates.REQUIRED_DECISIONS}))
 
     def rehearse(self):
-        run, manifest = miabmig.run_all(self.db, self.api, self.dir / "runs", self.mail, self.sieve, now=NOW)
+        src, tgt = synthetic.write_discoveries(self.dir / "disc")
+        run, manifest = miabmig.run_all(self.db, self.api, self.dir / "runs", self.mail, self.sieve, now=NOW,
+                                        source_discovery=src, target_discovery=tgt)
         self.assertTrue(all(s["result"] == "ok" for s in manifest["steps"]), manifest["steps"])
         # Simulated sync: the target vmail tree becomes an exact metadata copy.
         target_vmail = self.dir / "vmail"
@@ -92,7 +94,7 @@ class RehearsalTests(unittest.TestCase):
         g = {x["gate"]: x for x in result["gates"]}
         self.assertEqual(g["G3_provisioning_plan_clean"]["readiness_problems"],
                          {"actions_needs_verification": 2})
-        for name in ("G1_inventory_complete", "G4_sync_plan_ready",
+        for name in ("G0_environment_known", "G1_inventory_complete", "G4_sync_plan_ready",
                      "G5_owner_decisions_recorded", "G6_post_sync_metadata_consistent",
                      "G7_message_level_consistent"):
             self.assertEqual(g[name]["status"], "pass", (name, g[name]))

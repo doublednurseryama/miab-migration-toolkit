@@ -1,7 +1,8 @@
 """MIAB -> mailcow migration toolkit: single entry point (read-only, offline).
 
 Subcommands forward to the individual tools:
-  inventory, target, storage, compat, plan, sync-plan, verify, verify-messages, diff, nextcloud, gate, capture, backup-chain
+  inventory, target, storage, compat, plan, sync-plan, verify, verify-messages, diff, nextcloud, gate, capture,
+  backup-chain, discover
 plus:
   run    run every applicable read-only step into a new private run directory
   guide  ask for the inputs interactively, confirm, then do `run`
@@ -23,6 +24,7 @@ import sys
 import capture_target
 import compat
 import diff_runs
+import discover
 import duplicity_chain
 import gates
 import inventory
@@ -42,7 +44,7 @@ FORWARD = {
     "compat": compat.main, "plan": plan.main, "sync-plan": sync_plan.main, "verify": verify_sync.main,
     "diff": diff_runs.main, "nextcloud": nextcloud_inventory.main, "gate": gates.main,
     "capture": capture_target.main, "verify-messages": message_verify.main,
-    "backup-chain": duplicity_chain.main,
+    "backup-chain": duplicity_chain.main, "discover": discover.main,
 }
 
 
@@ -63,7 +65,8 @@ def make_run_dir(run_root, now=None):
 
 
 def run_all(db, api_dir, run_root, mailboxes_root=None, sieve_root=None, domains=None,
-            accounts=None, now=None, nextcloud_db=None, policy=None, inputs=None, manifest_key=None):
+            accounts=None, now=None, nextcloud_db=None, policy=None, inputs=None, manifest_key=None,
+            source_discovery=None, target_discovery=None):
     """Run every applicable read-only step. Returns (run_dir, manifest)."""
     run = make_run_dir(run_root, now)
     steps, outputs = [], {}
@@ -71,7 +74,7 @@ def run_all(db, api_dir, run_root, mailboxes_root=None, sieve_root=None, domains
     def step(name, filename, fn):
         try:
             data = fn()
-        except (OSError, sqlite3.Error, inventory.UnsupportedSchema) as exc:
+        except (OSError, ValueError, sqlite3.Error, inventory.UnsupportedSchema) as exc:
             steps.append({"step": name, "result": "failed", "error": type(exc).__name__})
             return None
         write_private(data, run / filename)
@@ -100,6 +103,22 @@ def run_all(db, api_dir, run_root, mailboxes_root=None, sieve_root=None, domains
     if nextcloud_db is not None:
         step("nextcloud_inventory", "nextcloud_inventory.json",
              lambda: nextcloud_inventory.nextcloud_inventory(nextcloud_db, db))
+    environment = None
+    discoveries = {"source": source_discovery, "target": target_discovery}
+    if any(discoveries.values()):
+        def assess_all():
+            out = {}
+            for role, path in discoveries.items():
+                if path is None:
+                    continue
+                disc = json.loads(Path(path).read_text(encoding="utf-8"))
+                if not isinstance(disc, dict) or disc.get("role") != role:
+                    raise ValueError(f"{role} discovery has the wrong role")
+                out[role] = discover.assess(disc)
+            return {"schema_version": 1, "scope": "environment-assessment", **out, "migration_ready": False}
+        environment = step("environment_assessment", "environment_report.json", assess_all)
+    else:
+        steps.append({"step": "environment_assessment", "result": "skipped", "reason": "no discovery files"})
     manifest = {
         "manifest_schema": 1,
         "toolkit_version": TOOLKIT_VERSION,
@@ -109,7 +128,9 @@ def run_all(db, api_dir, run_root, mailboxes_root=None, sieve_root=None, domains
                    "mailboxes_root_given": mailboxes_root is not None,
                    "sieve_root_given": sieve_root is not None,
                    "nextcloud_db": _sha256(nextcloud_db) if nextcloud_db is not None and Path(nextcloud_db).is_file() else None,
-                   "target_snapshot": (provisioning or {}).get("snapshots")},
+                   "target_snapshot": (provisioning or {}).get("snapshots"),
+                   "discovery": {r: _sha256(p) if p is not None and Path(p).is_file() else None
+                                 for r, p in discoveries.items()}},
         "selection": {"domains": len(domains or []), "accounts": len(accounts or [])},
         "steps": steps,
         "outputs": outputs,
@@ -118,6 +139,8 @@ def run_all(db, api_dir, run_root, mailboxes_root=None, sieve_root=None, domains
             "plan_blockers": (provisioning or {}).get("plan_blockers"),
             "provisioning_action_counts": (provisioning or {}).get("action_counts"),
             "sync_status_counts": (syncing or {}).get("status_counts"),
+            "environment_status_totals": {r: v["status_totals"] for r, v in (environment or {}).items()
+                                          if isinstance(v, dict) and "status_totals" in v} or None,
         },
         "migration_ready": False,
         "signed": manifest_key is not None,
@@ -167,7 +190,8 @@ def guide(input_fn=input):
 
 
 def _run_and_report(db, api, root, mail=None, sieve=None, domains=None, accounts=None, nextcloud=None,
-                    policy_path=None, inputs_path=None, key_path=None):
+                    policy_path=None, inputs_path=None, key_path=None, source_discovery=None,
+                    target_discovery=None):
     if not Path(db).is_file() or not Path(api).is_dir():
         print("Run failed: unavailable input.", file=sys.stderr)
         return 2
@@ -179,7 +203,8 @@ def _run_and_report(db, api, root, mail=None, sieve=None, domains=None, accounts
         return 2
     try:
         run, manifest = run_all(db, api, root, mail, sieve, domains, accounts, nextcloud_db=nextcloud,
-                                policy=policy, inputs=inputs, manifest_key=key)
+                                policy=policy, inputs=inputs, manifest_key=key,
+                                source_discovery=source_discovery, target_discovery=target_discovery)
     except PlanRefused as exc:
         print(f"Run refused: {exc}.", file=sys.stderr)
         return 3
@@ -215,6 +240,8 @@ def main(argv=None):
     r.add_argument("--policy", type=Path, help="Private account policy JSON")
     r.add_argument("--inputs", type=Path, help="Private operator inputs JSON")
     r.add_argument("--manifest-key", type=Path, help="Private HMAC key (>=32 bytes, mode 0600) to sign the manifest")
+    r.add_argument("--source-discovery", type=Path, help="Saved `miabmig discover --role source` output")
+    r.add_argument("--target-discovery", type=Path, help="Saved `miabmig discover --role target` output")
     sub.add_parser("guide", help="interactive guided run")
     sub.add_parser("version", help="print toolkit version")
     args = parser.parse_args(argv)
@@ -232,7 +259,8 @@ def main(argv=None):
         return 2
     return _run_and_report(args.db, args.api_dir, args.run_root, args.mailboxes_root,
                            args.sieve_root, args.domain, args.account, args.nextcloud_db,
-                           args.policy, args.inputs, args.manifest_key)
+                           args.policy, args.inputs, args.manifest_key, args.source_discovery,
+                           args.target_discovery)
 
 
 if __name__ == "__main__":

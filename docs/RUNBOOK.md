@@ -8,12 +8,14 @@ This is a template. Copy it to private operations notes and fill it in there; ne
 
 | Gate | Passes when |
 |---|---|
+| G0 environment known | The run includes source and target discovery (`miabmig discover`, read-only), and no environment check is `blocker`, `unknown`, `action_required` or `decision_required` (Dovecot outside the lab-tested 2.3 series, backup key file missing or readable by others, …) |
 | G1 inventory complete | Every run step succeeded and every target snapshot endpoint parsed |
 | G2 no compatibility blockers | No `blocker` and no `unknown` checks (password import stays `unknown` until lab-verified) |
 | G3 provisioning plan clean | No `conflict`, `needs_decision` or `blocked` actions and no plan blockers |
 | G4 sync plan ready | Every selected account is `ready_for_review` |
 | G5 owner decisions recorded | The decisions file has `choice`, `approved_by` and `date` for each required decision |
 | G6 post-sync metadata consistent | `verify_sync.py` verdict is `consistent_metadata` |
+| G7 message level consistent | `message_verify.py` verdict is `consistent_messages` |
 
 Decisions file (private; placeholders only shown):
 
@@ -30,8 +32,9 @@ Decisions file (private; placeholders only shown):
 ## Phases
 
 0. **Preconditions.** Written approval for the rehearsal scope. A restore of current backups has been tested. The isolated lab target matches the planned production version. Synthetic test accounts exist.
+1. **Discover.** On each host, as root: `miabmig discover --role source` (MIAB) and `--role target` (mailcow), saved privately. They read fixed files and run allowlisted version commands only; the output has no host names, addresses, backup URLs or key material.
 1. **Snapshot.** Take consistent, read-only copies of `users.sqlite`, `mail/mailboxes`, `mail/sieve` and, if used, the Nextcloud database; save mailcow GET responses with a read-only API key. Keep everything in a private, access-restricted location.
-2. **Run.** `miabmig run ... --run-root <private>` (add `--mailboxes-root`, `--sieve-root` and `--nextcloud-db` as available). Review `compat_report.json`, `provisioning_plan.json` and `sync_plan.json`.
+2. **Run.** `miabmig run ... --run-root <private>` (add `--mailboxes-root`, `--sieve-root`, `--nextcloud-db`, `--source-discovery` and `--target-discovery` as available). Review `compat_report.json`, `provisioning_plan.json` and `sync_plan.json`.
 3. **Decide.** Resolve every `blocker`, `decision_required`, `needs_decision` and `conflict`. Record the decisions (G5). Run again and use `miabmig diff` to confirm the expected changes only.
 4. **Lab rehearsal.** Provision in the lab by hand or with a separately reviewed tool. Test credentials (docs/CREDENTIALS.md), the initial sync and incremental syncs (docs/SYNC-PLAN.md), and `verify_sync.py` (G6). Test IMAP, SMTP, SOGo, DAV and Sieve with test logins. Rehearse rollback.
 5. **Production staging** (separate approval). Provision target objects. Run the initial sync while MIAB keeps serving mail. Repeat incremental syncs and verification until the deltas are small and stable.

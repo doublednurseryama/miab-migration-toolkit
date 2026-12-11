@@ -44,6 +44,15 @@ def _decisions(path):
 def evaluate(run_dir, decisions=None, verify_details=None, key=None, message_details=None):
     manifest, data = load_run(run_dir, key)
     gates = []
+    env = data.get("environment_report.json")
+    if env is None:
+        gates.append(_gate("G0_environment_known", None, reason="no environment discovery in the run"))
+    else:
+        missing = [r for r in ("source", "target") if r not in env]
+        open_checks = sorted(f"{r}:{c['check']}" for r in ("source", "target") for c in env.get(r, {}).get("checks", [])
+                             if c.get("status") in ("blocker", "unknown", "action_required", "decision_required"))
+        gates.append(_gate("G0_environment_known", not missing and not open_checks,
+                           roles_missing=missing, open_checks=open_checks))
     failed_steps = [s["step"] for s in manifest.get("steps", []) if s.get("result") == "failed"]
     target = data.get("target_inventory.json", {})
     bad_endpoints = sorted(k for k, v in target.get("endpoint_status", {}).items() if v != "ok")
