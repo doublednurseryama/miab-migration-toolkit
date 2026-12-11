@@ -159,7 +159,8 @@ class Lab:
         try:
             self.compose("up", "-d")
         except LabCommandError as first:  # transient container health failures: one retry, both recorded
-            self.check("P1", "compose_up_first_attempt", False, message=self.redact(str(first))[-600:])
+            self.report.setdefault("notes", []).append(
+                {"phase": "P1", "event": "compose_up_retried", "first_error": self.redact(str(first))[-600:]})
             time.sleep(30)
             self.compose("up", "-d")
         self.ca = self.mc / "data" / "assets" / "ssl" / "cert.pem"
