@@ -232,6 +232,23 @@ class HashImportTests(unittest.TestCase):
         self.assertEqual(result["result_counts"], {"already_rolled_back": 1, "rolled_back_verified": 1})
         self.assertFalse((self.receipts / hi.MARKER).exists())
 
+    def test_failed_session_kick_blocks_success_and_newer_password_is_preserved(self):
+        t = self.target()
+        t.kick = mock.Mock(return_value=False)
+        result = hi.run(t, self.plan, self.hashes, self.receipts, execute=True, mode="rollback")
+        self.assertTrue(result["stopped_early"])
+        self.assertTrue((self.receipts / hi.MARKER).exists())
+        receipt, = self.read_receipts().values()
+        self.assertEqual(receipt["revocations"], {a: "pending" for a in self.plan})
+        address = "alpha@one.invalid"
+        newer = "{BLF-CRYPT}$2y$synthetic-newer"
+        t.rows[address]["password"] = newer
+        t.kick = mock.Mock(return_value=True)
+        result = hi.run(t, self.plan, self.hashes, self.receipts, execute=True, mode="rollback")
+        self.assertEqual(result["refused"], "unresolved_recovery")
+        self.assertEqual(t.rows[address]["password"], newer)
+        self.assertTrue((self.receipts / hi.MARKER).exists())
+
     def test_rollback_does_not_overwrite_concurrent_gate_change(self):
         t = self.target()
         t.before_swap = lambda a: t.rows[a]["attributes"].update(imap_access="1")

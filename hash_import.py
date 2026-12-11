@@ -423,6 +423,34 @@ def private_fd(directory, name, flags):
     return fd
 
 
+@contextlib.contextmanager
+def private_directory(path):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(path.anchor, flags)
+    try:
+        for part in path.parts[1:]:
+            info = os.fstat(directory)
+            if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+                raise ImportRefused("receipt path crosses a writable non-sticky directory")
+            try:
+                child = os.open(part, flags, dir_fd=directory)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=directory)
+                except FileExistsError:
+                    pass
+                os.fsync(directory)
+                child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        info = os.fstat(directory)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ImportRefused("receipt directory must be owner-only (0700)")
+        yield directory
+    finally:
+        os.close(directory)
+
+
 def save_marker(directory, journal):
     name = f".recovery-{uuid4().hex}"
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
@@ -465,16 +493,18 @@ def swap(target, address, value, row, gate, mode):
 
 def recover_operations(target, plan, hashes, mode, operations, done):
     replayed = {}
-    pending = [a for a, op in operations.items() if op["outcome"] == "pending"]
-    if not pending:
+    affected = [a for a, op in operations.items() if op["outcome"] != "no_write"]
+    if not affected:
         return replayed
-    rows = target.read(pending, hashes)
-    for address in pending:
+    rows = target.read(affected, hashes)
+    for address in affected:
         operation = operations[address]
         row = rows.get(address)
         current = row_digest(row)
         if current == operation["after"]:
             operation["outcome"] = "verified"
+        elif operation["outcome"] == "verified":
+            raise ImportRefused("confirmed write drifted before recovery")
         elif current == operation["before"]:
             # Retry only the original CAS. A late original write and this retry
             # have the same postcondition and cannot overwrite a changed state.
@@ -525,12 +555,7 @@ def run(target, plan, hashes, receipt_dir, execute=False, now=None, mode="import
         raise ImportRefused("receipt path may not contain symbolic links")
     if _inside_git_worktree(receipt_dir / "x"):
         raise PlanRefused("refusing to write receipts inside a Git worktree")
-    receipt_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    directory = os.open(receipt_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        info = os.fstat(directory)
-        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
-            raise ImportRefused("receipt directory must be owner-only (0700)")
+    with private_directory(receipt_dir) as directory:
         lock = private_fd(directory, ".lock", os.O_WRONLY | os.O_CREAT)
         try:
             try:
@@ -540,8 +565,6 @@ def run(target, plan, hashes, receipt_dir, execute=False, now=None, mode="import
             return _run_locked(target, plan, hashes, directory, execute, now, mode)
         finally:
             os.close(lock)
-    finally:
-        os.close(directory)
 
 
 def _run_locked(target, plan, hashes, directory, execute, now, mode):
@@ -559,6 +582,7 @@ def _run_locked(target, plan, hashes, directory, execute, now, mode):
     recovery_complete = not previous
     cleanup_complete = True
     replayed = {}
+    recovered = set()
     try:
         if execute and previous:
             try:
@@ -571,6 +595,7 @@ def _run_locked(target, plan, hashes, directory, execute, now, mode):
             recovery_complete = (receipt["refused"] is None and recovery_complete
                                  and all(op["outcome"] != "pending" for op in operations.values()))
             if recovery_complete:
+                recovered = {a for a, op in operations.items() if op["outcome"] == "verified"}
                 operations.clear()
                 save_marker(directory, journal)
             else:
@@ -589,6 +614,8 @@ def _run_locked(target, plan, hashes, directory, execute, now, mode):
                     result = replayed.get(address, status)
                     if status == "ready" and not execute:
                         result = "would_import" if mode == "import" else "would_roll_back"
+                    elif status == "ready" and address in recovered:
+                        result = "changed_concurrently"
                     elif status == "ready":
                         after = {"authsource": "mailcow",
                                  "pw_fp": hashlib.sha256(hashes[address].encode()).hexdigest(),

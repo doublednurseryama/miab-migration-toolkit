@@ -146,11 +146,12 @@ class Lab:
     def up(self):
         hash_import.check_docker_environment()
         self.work.mkdir(parents=True, exist_ok=True)
-        if not self.mc.exists():
-            self.sh("git", "init", "-q", str(self.mc), cwd=self.work)
-            self.sh("git", "remote", "add", "origin", "https://github.com/mailcow/mailcow-dockerized.git")
-            self.sh("git", "fetch", "-q", "--depth", "1", "origin", MAILCOW_COMMIT)
-            self.sh("git", "checkout", "-q", "FETCH_HEAD")
+        if self.mc.exists() or self.mc.is_symlink():
+            raise LabCommandError("synthetic target requires a fresh mailcow checkout")
+        self.sh("git", "init", "-q", str(self.mc), cwd=self.work)
+        self.sh("git", "remote", "add", "origin", "https://github.com/mailcow/mailcow-dockerized.git")
+        self.sh("git", "fetch", "-q", "--depth", "1", "origin", MAILCOW_COMMIT)
+        self.sh("git", "checkout", "-q", "FETCH_HEAD")
         env_file = self.mc / ".env"
         if not env_file.exists() and not env_file.is_symlink():
             env_file.symlink_to("mailcow.conf")
