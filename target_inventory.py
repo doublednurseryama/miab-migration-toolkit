@@ -82,7 +82,8 @@ def target_facts(directory):
             "max_quota_for_mbox": _int(r.get("max_quota_for_mbox")),
             "active": _int(r.get("active"))}),
         "mailboxes": ("username", lambda r: {
-            "quota": _int(r.get("quota")), "active": _int(r.get("active"))}),
+            "quota": _int(r.get("quota")), "active": _int(r.get("active")),
+            "messages": _int(r.get("messages"))}),
         "aliases": ("address", lambda r: {
             "is_catch_all": _int(r.get("is_catch_all")),
             "goto": frozenset(g.strip().lower() for g in str(r.get("goto") or "").split(",") if g.strip()),

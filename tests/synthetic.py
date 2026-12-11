@@ -77,9 +77,9 @@ TARGET = {
         {"domain_name": "target.test", "max_quota_for_mbox": 0, "active": "1"},
     ],
     "mailbox_all.json": [
-        {"username": "alpha@one.invalid", "quota": 0, "active": 1, "domain": "one.invalid"},
-        {"username": "zulu@one.invalid", "quota": "3221225472", "active": 2},  # destination-only
-        {"username": "zulu@target.test", "quota": 0, "active": 1},           # out of scope
+        {"username": "alpha@one.invalid", "quota": 0, "active": 1, "domain": "one.invalid", "messages": 5},
+        {"username": "zulu@one.invalid", "quota": "3221225472", "active": 2, "messages": 3},  # destination-only
+        {"username": "zulu@target.test", "quota": 0, "active": 1, "messages": 0},           # out of scope
     ],
     "alias_all.json": [
         {"address": "sales@one.invalid", "goto": "alpha@one.invalid", "is_catch_all": 0, "active": 1},

@@ -168,6 +168,21 @@ def scan_sieve(sieve_root, accounts=None):
     return stats, extensions
 
 
+def storage_facts(mailboxes_root):
+    """Per-account Counters keyed by address, for in-memory comparison only. Never print."""
+    facts = {}
+    for domain in os.scandir(mailboxes_root):
+        if domain.is_symlink() or not _is_dir(domain):
+            continue
+        for account in os.scandir(domain.path):
+            if account.is_symlink() or not _is_dir(account):
+                continue
+            stats = scan_account(account.path)
+            if stats["folders"]:
+                facts[f"{account.name}@{domain.name}".lower()] = stats
+    return facts
+
+
 def storage_inventory(mailboxes_root, sieve_root=None):
     root = Path(mailboxes_root)
     totals, buckets = Counter(), Counter()

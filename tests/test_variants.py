@@ -140,7 +140,7 @@ class TargetInventoryTests(Base):
                                                 "version": "malformed"})
         self.assertEqual(r["mailboxes"], 1)
         self.assertEqual(r["malformed_records"], {"mailboxes": 2, "mailboxes.duplicate": 1})
-        self.assertEqual(r["missing_fields"], {"mailboxes.active": 1, "mailboxes.quota": 2})
+        self.assertEqual(r["missing_fields"], {"mailboxes.active": 1, "mailboxes.messages": 2, "mailboxes.quota": 2})
         self.assertEqual(r["mailbox_active_counts"], {"unknown": 1})
         self.assertIsNone(r["domains"])
         self.assertNoLeak(r)

@@ -7,6 +7,7 @@ Development authorized; production migration not authorized. No actual MIAB or m
 - `inventory.py` — aggregate source inventory (schema v2). Adds quota classes (unlimited / megabytes / gigabytes / bare bytes / invalid), alias classes (address, catch-all, domain alias, multi-target domain alias, multi-destination, empty destination, permitted senders), auto_aliases counts, alias sources shadowing users, admin count, allowlisted MFA type counts, distinct domain counts and optional archived-mailbox count from a mailboxes directory. v1 keys retained.
 - `target_inventory.py` — offline aggregate mailcow inventory from saved read-only API responses (version, domains, mailboxes, aliases, alias domains). Handles `{}` as empty, absent files, malformed JSON, malformed/duplicate records and missing fields.
 - `plan.py` — offline dry-run provisioning plan (design: docs/PROVISIONING-PLAN.md): ordered, dependency-linked mailcow actions with proposed/exists_skip/conflict/needs_decision/needs_verification/blocked statuses; domain/account selection; snapshot fingerprints; private 0600 output refused inside Git worktrees; aggregate stdout. No apply step.
+- `sync_plan.py` — offline dry-run per-account sync plan (design: docs/SYNC-PLAN.md): initial dsync backup only into new/empty target mailboxes with an emptiness guard, otherwise and for incremental/final phases one-way `doveadm sync -1`; quota fit vs planned/existing quota; snapshot warnings; archived Maildirs listed, never planned; placeholder-only unverified templates; private 0600 output. Runs nothing.
 - `storage_inventory.py` — read-only aggregate Maildir++ metadata (accounts, messages, bytes, folders, size buckets, tmp files, missing uidlist/subscriptions/maildirsize, anomalies) and Sieve usage (active scripts, personal/global scripts, allowlisted required extensions, redirect use, broken links). Never opens messages or follows symlinks; never emits names, paths or script text. compat.py adds mail_storage, in_flight_deliveries, storage_anomalies, sieve_filters and global_sieve_scripts checks when given the roots.
 - `compat.py` — offline compatibility report: domains missing on target, mailbox and alias collisions, destination-only mailboxes (blocker: dsync risk), catch-alls, domain-alias matches/conflicts, IDNA auto domain aliases, permitted senders, quota semantics and target domain limits, password-scheme classification (never "ready"), MFA, admin privileges, archived mailboxes, target data quality. Identities are compared in memory only; output is counts and status labels.
 
@@ -14,15 +15,15 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
 
 ## Evidence
 
-`python3 -m unittest discover -s tests -v`: 37/37 pass on Python 3.10.20, 3.11.18, 3.12.3 and 3.13.18 (local, synthetic). GitHub Actions "Synthetic tests" (3.10/3.12/3.13) passed for this change (run 48675204638) and for main @ 82fa590 (run 48663571744). No live compatibility evidence.
+`python3 -m unittest discover -s tests -v`: 42/42 pass on Python 3.10.20, 3.11.18, 3.12.3 and 3.13.18 (local, synthetic). GitHub Actions "Synthetic tests" (3.10/3.12/3.13) passed for this change (run 48675204638) and for main @ 82fa590 (run 48663571744). No live compatibility evidence.
 
 ## Known gaps
 
-No apply step or live API client (saved snapshots only), source-version discovery, Sieve import, app passwords, Nextcloud, SSO, password import, provisioning or mailbox sync. Source DB is read twice by `compat.py` (inventory then facts); use a consistent snapshot. Domain-alias handling of mailcow's alias-domain semantics (same local part) vs MIAB `@a -> @b` is assumed equivalent but unverified. Status thresholds are conservative proposals for review.
+No apply step, sync execution or live API client (saved snapshots only), source-version discovery, Sieve import, app passwords, Nextcloud, SSO, password import, provisioning or mailbox sync. Source DB is read twice by `compat.py` (inventory then facts); use a consistent snapshot. Domain-alias handling of mailcow's alias-domain semantics (same local part) vs MIAB `@a -> @b` is assumed equivalent but unverified. Status thresholds are conservative proposals for review.
 
 ## Next authorized task
 
-Owner review of compatibility statuses and the dry-run plan design. Next offline work: dsync/imapsync sync-plan design using storage inventory (per-account size vs planned quota). Lab verification of plan mappings in an isolated mailcow instance before any apply step. No write operations before review of the actual target API/schema and isolated test design.
+Owner review of compatibility statuses and the dry-run plan design. Owner decision needed on sync transport (docs/SYNC-PLAN.md). Next offline work: post-sync verification report design (per-folder counts, UIDVALIDITY, flags, subscriptions) comparing two snapshots; guided terminal dashboard wrapper over the read-only tools. Lab verification of plan mappings in an isolated mailcow instance before any apply step. No write operations before review of the actual target API/schema and isolated test design.
 
 Reproduce: `python3 -m unittest discover -s tests -v`
 

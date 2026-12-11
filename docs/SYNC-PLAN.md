@@ -1,0 +1,48 @@
+# Mailbox sync plan — design
+
+Status: design plus an offline plan generator (`sync_plan.py`). Nothing in this repository runs dsync, imapsync or any network operation.
+
+## Constraints
+
+- The toolkit never collects plaintext passwords, so per-user IMAP logins to the source (imapsync, and mailcow sync jobs, which run imapsync) are not usable without a separate credential decision.
+- `doveadm backup` makes the destination match the source and deletes destination-only mail and folders. `doveadm sync -1` is the documented choice when the destination may already hold new mail. Both can be rerun for incremental updates.
+- UIDs, UIDVALIDITY, flags and subscriptions must be preserved and verified on test accounts. Lost UIDs make clients download everything again.
+
+## Phases (per account)
+
+| Phase | Method | Guard |
+|---|---|---|
+| initial | `doveadm backup` **only** when the target mailbox is new or reported at 0 messages; otherwise `doveadm sync -1` | Re-check emptiness immediately before the run; consistent source snapshot |
+| incremental (repeatable) | `doveadm sync -1` | Fresh source snapshot; compare counts after each run |
+| final | `doveadm sync -1` | After the MX cutover, once the source has stopped receiving mail; verify on test logins |
+
+An unknown target message count never allows `backup`.
+
+## Account status
+
+- `ready_for_review`: the target mailbox exists or is `proposed` in the provisioning plan, and the source Maildir exists and fits the quota.
+- `needs_decision`: no source Maildir, or the source is larger than the planned or existing quota.
+- `blocked`: the provisioning plan cannot create the target mailbox yet.
+
+Warnings: `near_quota` (over 90 %), `in_flight_deliveries_in_snapshot`, `no_dovecot_uidlist_uids_may_change`, `target_message_count_unknown`, `quota_unknown`. Archived MIAB Maildirs (no users row) are listed separately and never planned.
+
+## Transport options (operator decision; none implemented)
+
+1. **Staged Maildir copy (templates assume this):** copy a consistent read-only snapshot of each source Maildir to a staging path that the target Dovecot can read (`STAGING_ROOT`), then run dsync with `-R` from that `maildir:` location. Needs no source credentials and no network listener on the source. Needs disk space, careful ownership and permissions on the staging copy, and cleanup afterwards.
+2. **dsync over doveadm TCP:** source and target Dovecot share a `doveadm_password` and the source exposes a doveadm listener. This is a production server change on MIAB and needs approval, a firewall scope and TLS.
+3. **imapc with a master user:** the target pulls over IMAPS using a Dovecot master user configured on the source. This is also a production change and a credential to protect.
+4. **imapsync / mailcow sync jobs:** needs each user's password or OAuth2 and copies over IMAP. Last resort.
+
+## Command templates
+
+Templates use placeholders only (`{ACCOUNT}`, `{DOMAIN}`, `{LOCAL_PART}`, `{STAGING_ROOT}`) and are marked `unverified`. Any future apply step must quote substituted values, check the installed Dovecot version and its option semantics, and run inside the target's Dovecot environment.
+
+## Verification after each phase
+
+Compare per-folder message counts, UIDVALIDITY/UIDs (sampled), flags and keywords, subscriptions and quota usage. Do test IMAP/SMTP/SOGo logins on disposable synthetic accounts first.
+
+## References
+
+- https://doc.dovecot.org/latest/core/admin/migration.html
+- https://docs.mailcow.email/post_installation/firststeps-sync_jobs_migration/
+- mail-in-a-box `setup/mail-dovecot.sh` (Maildir++ layout, Sieve paths)
