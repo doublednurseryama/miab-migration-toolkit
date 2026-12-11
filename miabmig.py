@@ -1,7 +1,7 @@
 """MIAB -> mailcow migration toolkit: single entry point (read-only, offline).
 
 Subcommands forward to the individual tools:
-  inventory, target, storage, compat, plan, sync-plan, verify
+  inventory, target, storage, compat, plan, sync-plan, verify, diff
 plus:
   run    run every applicable read-only step into a new private run directory
   guide  ask for the inputs interactively, confirm, then do `run`
@@ -21,6 +21,7 @@ import sqlite3
 import sys
 
 import compat
+import diff_runs
 import inventory
 import plan
 import storage_inventory
@@ -29,10 +30,11 @@ import target_inventory
 import verify_sync
 from plan import PlanRefused, _inside_git_worktree, write_private
 
-TOOLKIT_VERSION = "0.1.0-dev"
+TOOLKIT_VERSION = "0.1.0.dev0"
 FORWARD = {
     "inventory": inventory.main, "target": target_inventory.main, "storage": storage_inventory.main,
     "compat": compat.main, "plan": plan.main, "sync-plan": sync_plan.main, "verify": verify_sync.main,
+    "diff": diff_runs.main,
 }
 
 

@@ -8,6 +8,8 @@ Development authorized; production migration not authorized. No actual MIAB or m
 - `target_inventory.py` — offline aggregate mailcow inventory from saved read-only API responses (version, domains, mailboxes, aliases, alias domains). Handles `{}` as empty, absent files, malformed JSON, malformed/duplicate records and missing fields.
 - `plan.py` — offline dry-run provisioning plan (design: docs/PROVISIONING-PLAN.md): ordered, dependency-linked mailcow actions with proposed/exists_skip/conflict/needs_decision/needs_verification/blocked statuses; domain/account selection; snapshot fingerprints; private 0600 output refused inside Git worktrees; aggregate stdout. No apply step.
 - `miabmig.py` — single entry point: forwards to each tool; `run` writes all applicable read-only reports into a new private run directory (0700, files 0600, refused inside Git worktrees) with manifest.json (input fingerprints, step results, output SHA-256, headline counts); `guide` asks for inputs interactively and confirms before running.
+- `diff_runs.py` (`miabmig diff`) — verifies two run directories against their manifest checksums, then reports aggregate drift: changed input snapshots, check status/count changes, plan blockers added/resolved, provisioning and sync count deltas. Exit 0/1/2/4.
+- Packaging: pyproject.toml (no runtime dependencies) with `miabmig` console script; CI installs it and runs `miabmig version`.
 - `verify_sync.py` — offline post-sync Maildir metadata comparison (per-folder message counts, IMAP flags from file names, UIDVALIDITY from dovecot-uidlist, subscriptions); verdict consistent_metadata / mismatch / incomplete / nothing_compared; private 0600 detail file optional; exit 0 only when consistent. No byte comparison (mailcow mail_crypt).
 - `sync_plan.py` — offline dry-run per-account sync plan (design: docs/SYNC-PLAN.md): initial dsync backup only into new/empty target mailboxes with an emptiness guard, otherwise and for incremental/final phases one-way `doveadm sync -1`; quota fit vs planned/existing quota; snapshot warnings; archived Maildirs listed, never planned; placeholder-only unverified templates; private 0600 output. Runs nothing.
 - `storage_inventory.py` — read-only aggregate Maildir++ metadata (accounts, messages, bytes, folders, size buckets, tmp files, missing uidlist/subscriptions/maildirsize, anomalies) and Sieve usage (active scripts, personal/global scripts, allowlisted required extensions, redirect use, broken links). Never opens messages or follows symlinks; never emits names, paths or script text. compat.py adds mail_storage, in_flight_deliveries, storage_anomalies, sieve_filters and global_sieve_scripts checks when given the roots.
@@ -17,7 +19,7 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
 
 ## Evidence
 
-`python3 -m unittest discover -s tests -v`: 51/51 pass on Python 3.10.20, 3.11.18, 3.12.3 and 3.13.18 (local, synthetic). GitHub Actions "Synthetic tests" (3.10/3.12/3.13) passed for this change (run 48675204638) and for main @ 82fa590 (run 48663571744). No live compatibility evidence.
+`python3 -m unittest discover -s tests -v`: 54/54 pass on Python 3.10.20, 3.11.18, 3.12.3 and 3.13.18 (local, synthetic). GitHub Actions "Synthetic tests" (3.10/3.12/3.13) passed for this change (run 48675204638) and for main @ 82fa590 (run 48663571744). No live compatibility evidence.
 
 ## Known gaps
 
@@ -25,7 +27,7 @@ No apply step, sync execution or live API client (saved snapshots only), source-
 
 ## Next authorized task
 
-Owner review of compatibility statuses and the dry-run plan design. Owner decision needed on sync transport (docs/SYNC-PLAN.md). Next offline work: run-to-run diff (compare two manifests/compat reports to track drift between rehearsals); packaging (pyproject, console script). Lab verification of plan mappings in an isolated mailcow instance before any apply step. No write operations before review of the actual target API/schema and isolated test design.
+Owner review of compatibility statuses and the dry-run plan design. Owner decision needed on sync transport (docs/SYNC-PLAN.md). Next offline work: Nextcloud inventory design (separate optional module; read-only DB/config metadata, user_external IMAP backend mapping). Lab verification of plan mappings in an isolated mailcow instance before any apply step. No write operations before review of the actual target API/schema and isolated test design.
 
 Reproduce: `python3 -m unittest discover -s tests -v`
 

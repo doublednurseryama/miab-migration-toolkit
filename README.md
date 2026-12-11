@@ -7,6 +7,7 @@ Start with [current status](docs/STATUS.md) and [agent onboarding](AGENTS.md).
 ```sh
 python3 -m unittest discover -s tests -v
 python3 miabmig.py guide        # interactive, read-only
+python3 miabmig.py diff /private/runs/run-A /private/runs/run-B   # aggregate drift between rehearsals
 python3 miabmig.py run --db /path/to/users.sqlite --api-dir /path/to/private/mailcow-snapshot --run-root /private/runs [--mailboxes-root ... [--sieve-root ...]]
 python3 inventory.py --db /path/to/users.sqlite [--mailboxes-root /path/to/mail/mailboxes]
 python3 target_inventory.py --api-dir /path/to/private/mailcow-snapshot
@@ -21,7 +22,7 @@ Use only an authorized, consistent administrator-prepared database snapshot. Rep
 
 The target snapshot is a private directory of saved mailcow GET responses taken with a **read-only** API key: `version.json` (`/api/v1/get/status/version`), `domain_all.json` (`/api/v1/get/domain/all`), `mailbox_all.json` (`/api/v1/get/mailbox/all`), `alias_all.json` (`/api/v1/get/alias/all`) and `alias_domain_all.json` (`/api/v1/get/alias-domain/all`). These files contain real identities: keep them outside Git (`reports/` is ignored), restrict permissions and delete them after use. A missing file makes the dependent checks `unknown`.
 
-`miabmig.py` is the single entry point: it forwards `inventory`, `target`, `storage`, `compat`, `plan`, `sync-plan` and `verify` to the tools below, and `run`/`guide` write every applicable report into a new private run directory (0700, files 0600, never inside a Git worktree) with a `manifest.json` of input fingerprints, step results and output checksums.
+`miabmig.py` is the single entry point: it forwards `inventory`, `target`, `storage`, `compat`, `plan`, `sync-plan`, `verify` and `diff` to the tools below, and `run`/`guide` write every applicable report into a new private run directory (0700, files 0600, never inside a Git worktree) with a `manifest.json` of input fingerprints, step results and output checksums. `diff` verifies both runs against their manifests and reports aggregate drift (exit 0 none, 1 drift, 4 integrity failure). `pip install .` provides a `miabmig` command; there are no runtime dependencies.
 
 `storage_inventory.py` reads only file metadata from mailboxes (never message contents) and, for Sieve, lists required extensions and whether `redirect` is used, without emitting script text, names or paths. Symlinks are not followed.
 
