@@ -33,6 +33,10 @@ Warnings: `near_quota` (over 90 %), `in_flight_deliveries_in_snapshot`, `no_dove
 3. **imapc with a master user:** the target pulls over IMAPS using a Dovecot master user configured on the source. This is also a production change and a credential to protect.
 4. **imapsync / mailcow sync jobs:** needs each user's password or OAuth2 and copies over IMAP. Last resort.
 
+## Target storage note
+
+mailcow keeps mail at `/var/vmail/<domain>/<user>` (Maildir, Dovecot `mail_home`/`mail_location`) and enables Dovecot `mail_crypt` global encryption. Never copy Maildir files directly into the target volume: write only through the target Dovecot (dsync), and never compare byte sizes between source and target.
+
 ## Command templates
 
 Templates use placeholders only (`{ACCOUNT}`, `{DOMAIN}`, `{LOCAL_PART}`, `{STAGING_ROOT}`) and are marked `unverified`. Any future apply step must quote substituted values, check the installed Dovecot version and its option semantics, and run inside the target's Dovecot environment.

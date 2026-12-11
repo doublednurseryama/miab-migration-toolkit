@@ -11,6 +11,7 @@ python3 target_inventory.py --api-dir /path/to/private/mailcow-snapshot
 python3 compat.py --db /path/to/users.sqlite --api-dir /path/to/private/mailcow-snapshot [--mailboxes-root ... [--sieve-root ...]]
 python3 storage_inventory.py --mailboxes-root /path/to/mail/mailboxes [--sieve-root /path/to/mail/sieve]
 python3 plan.py --db /path/to/users.sqlite --api-dir /path/to/private/mailcow-snapshot --out /private/path/plan.json
+python3 verify_sync.py --source-root /path/to/source/mailboxes-copy --target-root /path/to/target/vmail-copy [--out /private/path/verify.json]
 python3 sync_plan.py --db /path/to/users.sqlite --api-dir /path/to/private/mailcow-snapshot --mailboxes-root /path/to/mail/mailboxes --out /private/path/sync.json
 ```
 
@@ -23,6 +24,8 @@ The target snapshot is a private directory of saved mailcow GET responses taken 
 `plan.py` writes a dry-run provisioning plan (identity-bearing, mode 0600, never inside a Git worktree) and prints only an aggregate summary; see [docs/PROVISIONING-PLAN.md](docs/PROVISIONING-PLAN.md). There is no apply step.
 
 `sync_plan.py` writes a dry-run per-account sync plan (initial `doveadm backup` only into empty mailboxes, otherwise one-way `doveadm sync -1`) with guards and unverified placeholder templates; see [docs/SYNC-PLAN.md](docs/SYNC-PLAN.md). It runs nothing.
+
+`verify_sync.py` compares source and target Maildir metadata after a sync (per-folder counts, flags, UIDVALIDITY, subscriptions; never byte sizes, because mailcow encrypts mail at rest). It exits 0 only for `consistent_metadata`, which still does not prove message content integrity.
 
 Each compatibility check reports one of `ok`, `info`, `action_required`, `decision_required`, `unknown` or `blocker`. `migration_ready` is always `false`; a recognized password-hash prefix is never treated as import readiness.
 
