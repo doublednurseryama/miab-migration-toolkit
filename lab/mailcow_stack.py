@@ -1257,9 +1257,10 @@ def _p11(lab):
     # Source-read @ 4721f2e: sogo_access only steers the post-login redirect (triggers.user.inc.php L86);
     # sogo-auth.php ?login= checks pending_pw_update and tenancy, not sogo_access. Measured, not assumed.
     sso, detail = lab.sogo_web(page2, u)
-    lab.report.setdefault("notes", []).append(
-        f"P11 observed (not asserted): SOGo SSO (/sogo-auth.php?login=self) with sogo_access=0 after the "
-        f"change -> {sso} ({detail})")
+    # Runs 48876146711 and 48876151924 observed "ok": the lock is redirect-only. Asserted as a known
+    # limitation so a mailcow change in either direction is noticed.
+    lab.check("P11", "known_limitation_sso_url_still_opens_webmail_when_locked", sso == "ok", result=sso,
+              detail=detail)
     tmp = Path(tempfile.mkdtemp(prefix="lab-web-"))
     cap = tmp / "cap"
     capture_target.capture(f"https://{HOST}", lab.api_key, cap,
