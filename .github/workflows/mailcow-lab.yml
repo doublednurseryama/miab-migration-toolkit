@@ -1,0 +1,30 @@
+name: mailcow integration lab (synthetic)
+# Disposable runner only: mailcow-dockerized at the commit pinned in lab/mailcow_verify.py,
+# lab name mail.lab.test, random per-run passwords, no real hosts or data.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['feat/mailcow-**']
+permissions:
+  contents: read
+jobs:
+  mailcow-lab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends duplicity gnupg
+          docker version --format '{{.Server.Version}}'
+          docker compose version --short
+      - name: Run lab
+        run: sudo python3 lab/mailcow_stack.py --workdir "$RUNNER_TEMP/mc" --report "$RUNNER_TEMP/mailcow-lab-report.json"
+      - name: Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mailcow-lab-report
+          path: ${{ runner.temp }}/mailcow-lab-report.json
+          if-no-files-found: warn
