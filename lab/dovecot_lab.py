@@ -33,8 +33,10 @@ userdb {{
 
 
 def available():
-    return (os.geteuid() == 0 and shutil.which("dovecot") is not None and shutil.which("doveadm") is not None
-            and _vmail() is not None)
+    if not (os.geteuid() == 0 and shutil.which("dovecot") and shutil.which("doveadm") and _vmail()):
+        return False
+    version = subprocess.run(["dovecot", "--version"], capture_output=True, text=True).stdout
+    return version.startswith("2.3.")  # config syntax and the lab findings are for Dovecot 2.3
 
 
 def _vmail():

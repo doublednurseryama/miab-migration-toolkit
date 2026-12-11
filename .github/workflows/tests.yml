@@ -21,7 +21,8 @@ jobs:
 
   lab-dovecot:
     name: Isolated Dovecot lab (synthetic)
-    runs-on: ubuntu-latest
+    # Pinned: Ubuntu 24.04 ships Dovecot 2.3 (as MIAB and mailcow use); newer images ship 2.4.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install Dovecot 2.3 without starting a system service
@@ -34,4 +35,7 @@ jobs:
           id vmail || sudo useradd -r -u 5000 -U -d /nonexistent -s /usr/sbin/nologin vmail
           dovecot --version
       - name: Lab integration tests
-        run: sudo MIAB_LAB_DOVECOT=1 python3 -m unittest tests.test_lab_dovecot -v
+        run: |
+          sudo MIAB_LAB_DOVECOT=1 python3 -m unittest tests.test_lab_dovecot -v 2>&1 | tee lab.log
+          grep -q "^OK$" lab.log
+          ! grep -q "skipped" lab.log
