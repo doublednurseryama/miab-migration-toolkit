@@ -8,13 +8,16 @@ Start with [current status](docs/STATUS.md) and [agent onboarding](AGENTS.md).
 python3 -m unittest discover -s tests -v
 python3 inventory.py --db /path/to/users.sqlite [--mailboxes-root /path/to/mail/mailboxes]
 python3 target_inventory.py --api-dir /path/to/private/mailcow-snapshot
-python3 compat.py --db /path/to/users.sqlite --api-dir /path/to/private/mailcow-snapshot
+python3 compat.py --db /path/to/users.sqlite --api-dir /path/to/private/mailcow-snapshot [--mailboxes-root ... [--sieve-root ...]]
+python3 storage_inventory.py --mailboxes-root /path/to/mail/mailboxes [--sieve-root /path/to/mail/sieve]
 python3 plan.py --db /path/to/users.sqlite --api-dir /path/to/private/mailcow-snapshot --out /private/path/plan.json
 ```
 
 Use only an authorized, consistent administrator-prepared database snapshot. Reports contain aggregate counts and status labels, not account identifiers, domains or credential values. No target writes or network calls are implemented.
 
 The target snapshot is a private directory of saved mailcow GET responses taken with a **read-only** API key: `version.json` (`/api/v1/get/status/version`), `domain_all.json` (`/api/v1/get/domain/all`), `mailbox_all.json` (`/api/v1/get/mailbox/all`), `alias_all.json` (`/api/v1/get/alias/all`) and `alias_domain_all.json` (`/api/v1/get/alias-domain/all`). These files contain real identities: keep them outside Git (`reports/` is ignored), restrict permissions and delete them after use. A missing file makes the dependent checks `unknown`.
+
+`storage_inventory.py` reads only file metadata from mailboxes (never message contents) and, for Sieve, lists required extensions and whether `redirect` is used, without emitting script text, names or paths. Symlinks are not followed.
 
 `plan.py` writes a dry-run provisioning plan (identity-bearing, mode 0600, never inside a Git worktree) and prints only an aggregate summary; see [docs/PROVISIONING-PLAN.md](docs/PROVISIONING-PLAN.md). There is no apply step.
 

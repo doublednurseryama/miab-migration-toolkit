@@ -12,6 +12,7 @@ import sqlite3
 import sys
 
 from inventory import UnsupportedSchema, classify_aliases, inventory, source_facts, _domain
+from storage_inventory import storage_inventory
 from target_inventory import summarize, target_facts
 
 STATUSES = ("ok", "info", "action_required", "decision_required", "unknown", "blocker")
@@ -139,7 +140,34 @@ def compare(src, tgt):
     return checks
 
 
-def report(db, api_dir, mailboxes_root=None):
+def storage_checks(checks, storage):
+    """Add checks from an aggregate storage_inventory result."""
+    _check(checks, "mail_storage", "info", accounts=storage["maildir_accounts"],
+           messages=storage["messages"], bytes=storage["message_bytes"], folders=storage["folders"])
+    tmp = storage["accounts_with_tmp_files"]
+    _check(checks, "in_flight_deliveries", "info" if tmp else "ok", accounts=tmp,
+           note="tmp/ files suggest a live snapshot; take a consistent copy before sync")
+    odd = storage["unreadable_entries"] + storage["symlinks_skipped"] + storage["directories_without_maildir"]
+    _check(checks, "storage_anomalies", "decision_required" if odd else "ok",
+           unreadable=storage["unreadable_entries"], symlinks_skipped=storage["symlinks_skipped"],
+           directories_without_maildir=storage["directories_without_maildir"])
+    sieve = storage["sieve"]
+    if sieve is None:
+        _check(checks, "sieve_filters", "unknown", detail="sieve root not provided")
+        return
+    active = sieve["accounts_with_active_script"]
+    other = sieve["required_extension_counts"].get("other", 0)
+    broken = sieve["active_links_outside_root_or_dangling"] + sieve["unreadable_entries"] + sieve["oversize_scripts_skipped"]
+    status = "decision_required" if other or broken else "action_required" if active else "ok"
+    _check(checks, "sieve_filters", status, accounts_with_active_script=active,
+           unrecognized_extensions=other, redirecting_scripts=sieve["scripts_using_redirect"],
+           broken_or_skipped=broken, note="import via ManageSieve after target verification")
+    globals_ = sieve["global_before_scripts"] + sieve["global_after_scripts"]
+    _check(checks, "global_sieve_scripts", "info" if globals_ else "ok", count=globals_,
+           note="server-wide MIAB scripts are not migrated; compare with mailcow defaults")
+
+
+def report(db, api_dir, mailboxes_root=None, sieve_root=None):
     src_summary = inventory(db, mailboxes_root)
     src = source_facts(db, mailboxes_root)
     tgt = target_facts(api_dir)
@@ -169,12 +197,17 @@ def report(db, api_dir, mailboxes_root=None):
         _check(checks, "target_data_quality", "unknown",
                malformed_records=sum(tgt["malformed_records"].values()),
                missing_fields=sum(tgt["missing_fields"].values()))
+    storage = None
+    if mailboxes_root is not None:
+        storage = storage_inventory(mailboxes_root, sieve_root)
+        storage_checks(checks, storage)
     totals = {s: sum(1 for c in checks if c["status"] == s) for s in STATUSES}
     return {
         "schema_version": 1,
         "scope": "offline-compatibility-report",
         "source": src_summary,
         "target": summarize(tgt),
+        "storage": storage,
         "checks": checks,
         "status_totals": totals,
         "migration_ready": False,
@@ -186,12 +219,13 @@ def main(argv=None):
     parser.add_argument("--db", required=True, type=Path, help="Source users.sqlite snapshot")
     parser.add_argument("--api-dir", required=True, type=Path, help="Saved mailcow API responses")
     parser.add_argument("--mailboxes-root", type=Path, help="Optional source mail/mailboxes path")
+    parser.add_argument("--sieve-root", type=Path, help="Optional source mail/sieve path (needs --mailboxes-root)")
     args = parser.parse_args(argv)
     if not args.api_dir.is_dir():
         print("Compatibility report failed: snapshot directory unavailable.", file=sys.stderr)
         return 2
     try:
-        result = report(args.db, args.api_dir, args.mailboxes_root)
+        result = report(args.db, args.api_dir, args.mailboxes_root, args.sieve_root)
     except (OSError, sqlite3.Error, UnsupportedSchema):
         print("Compatibility report failed: unavailable source or unsupported schema.", file=sys.stderr)
         return 2
