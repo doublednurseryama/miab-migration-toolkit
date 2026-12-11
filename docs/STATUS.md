@@ -4,7 +4,25 @@ Integration base is GitHub main at `46c620d678278e86f4e8968c015eb7451d9f4a48`, i
 
 The credential hardening branch addresses MIAB-001 through MIAB-008. It adds durable, binding-scoped write recovery, synthetic Docker identity checks, gate validation before idempotent success, rollback CAS protection for gate attributes, session revocation tracking, UTC timestamp comparison, owner-only receipt storage, and corrected lab coverage statements. This candidate combines the credential protections with the current main rehearsal, webmail redirect policy, protocol lifecycle, alias routing, send-as drift and SSH push/pull coverage. The independent offline alias and message export corrections and isolated OpenSSH tests are included.
 
-Local verification on Python 3.13.5 and Linux x86_64 passed 152 tests with 12 opt-in lab skips and exit 0 (`TMPDIR=/dev/shm python3 -m unittest discover -s tests -v`). The initial merged-main baseline exposed the previously reported receipt timestamp-ordering flake. The reviewed branch uses receipt identity instead of filesystem timestamps. At `8e19703`, [hosted synthetic CI](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/48877328774) passed and the [isolated mailcow lab](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/48877328970) passed 70/70. The first hosted mailcow run passed 69/70 and exposed Dovecot’s explicit no-session exit status. The branch now distinguishes that outcome from errors and warnings. Negative-path tests cover a committed write with lost acknowledgement, failure to flush or revoke sessions, and interruption followed by concurrent state changes.
+Local acceptance used Python 3.13.5 on Linux x86_64 and `TMPDIR=/dev/shm python3 -m unittest discover -s tests -v`. The synthesized Dovecot, Duplicity and OpenSSH tests are opt-in on the local host and run in hosted CI.
+
+| Review finding | Consolidated acceptance check |
+| --- | --- |
+| MIAB-001 | Lost acknowledgement, code interruption and post-write drift retain durable recovery. P8 verifies resumed rollback and cache cleanup. |
+| MIAB-002 | SQL and Dovecot operations bind to the local engine, resolved Compose configuration and running container IDs. The lab's dynamic project also supplies the SSH network identity. |
+| MIAB-003 | Bytewise hash equality and planned protocol/webmail gates are checked before idempotent import success. |
+| MIAB-004 | Rollback CAS protects observed protocol flags and the webmail flag, including concurrent changes. |
+| MIAB-005 | A failed cache flush or session revocation retains pending obligations. The verified Dovecot no-session result is accepted distinctly from warnings and errors. |
+| MIAB-006 | Gate timestamps normalize to UTC with offset, malformed-input and boundary coverage. |
+| MIAB-007 | Owner-only directories and files, link checks and durable marker replacement protect private receipts and recovery. |
+| MIAB-008 | Current coverage and historical evidence are reconciled in this status and the lab and credential documentation. |
+
+### Branch inventory
+
+- Already integrated in main: `ci/duplicity-lab`, `feat/assessment-hardening`, `feat/credential-research`, `feat/dry-run-plan`, `feat/e2e-hardening`, `feat/gates-runbook`, `feat/mailcow-access-semantics`, `feat/mailcow-aliases`, `feat/mailcow-capabilities`, `feat/mailcow-credential-lab`, `feat/mailcow-hash-import`, `feat/mailcow-rehearsal`, `feat/mailcow-rollback`, `feat/mailcow-sieve-eas-sogo`, `feat/mailcow-ssh-sync`, `feat/nextcloud-inventory`, `feat/run-diff`, `feat/sieve-plan`, `feat/storage-inventory`, `feat/sync-plan`, `feat/target-inventory-compat`, `feat/unified-cli` and `feat/verify-sync`. Main's recent protocol, transport, alias, access and rehearsal work was stacked across PRs #18–#23.
+- Merged into the candidate: `feat/mailcow-credential-recovery-hardening` at `f930e6e`; independent `feat/alias-domain-equivalence` at `af20fa1` and `feat/message-export-coverage` at `12cb305`; and the credential-hardening descendants `feat/dovecot-ssh-lab` at `fd305a4`, `feat/mailcow-managesieve-lab` at `10bd9b9`, `feat/mailcow-eas-lab` at `170b009` and `feat/mailcow-sogo-sso-lab` at `6325c7b`. The local `review/mailcow-credential-checkpoint` at `8a31978` is an ancestor via the independent branches.
+- Omitted duplicate branches: `feat/mailcow-lab-run` at `e9b81f1` is an older alternative CI setup, superseded by merged workflows. `feat/receipt-test-determinism` at `313441c` is superseded by the integrated filename-based test fixture. `feat/mailcow-alias-routing-lab` at `2d14038` is superseded by broader P10 alias routing and send-as coverage already on main. These refs and their history remain available.
+- The local `main` is a historical checkout. The candidate was created from the verified remote main, `46c620d`.
 
 Development scope is synthetic. Review the consolidated executable revision and its hosted checks before considering any separately authorized main integration. Production access and migrations remain outside scope. ActiveSync device synchronization, a strict mailcow-side webmail lock, reverse cutover sync and production rehearsal remain open.
 
@@ -49,6 +67,6 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
 
 - Guarded hash import (`hash_import.py`, `miabmig hash-import`, lab only; docs/CREDENTIALS.md): plan-selected, strict pattern, all-or-nothing preflight, compare-and-swap write with read-back, auth-cache flush, no secrets on command lines or in receipts. The mailcow lab's P3 now uses it.
 - Planner: every `create_domain` carries `restart_sogo: 1` (required for DAV/EAS; README).
-- Rollback and interruption recovery (`hash-import --rollback`; docs/CREDENTIALS.md): source hash and planned gate restored in one compare-and-swap, read-back, cache flush and session kick; interrupted runs flush and record, killed runs are detected and the next run flushes first and resumes. `gate-status` now requires `--changed-after` (mailcow sets `passwd_update` at creation). Lab P8 covers hash conversion, the pre-hashed API method, measured cache masking, rollback and interruption.
+- Rollback and interruption recovery (`hash-import --rollback`; docs/CREDENTIALS.md): source hash and planned gate restored in one compare-and-swap, read-back, cache flush and session kick; interrupted runs flush and record, killed runs leave durable intent for guarded reconciliation and required cleanup. `gate-status` now requires `--changed-after` (mailcow sets `passwd_update` at creation). Lab P8 covers hash conversion, the pre-hashed API method, measured cache masking, rollback and interruption.
 
 Provenance: AI-assisted implementation under human direction. Sessions 2026-12-10 (second and third): Claude Opus 5.5 (claude-opus-5-5); reasoning effort not exposed in the environment.

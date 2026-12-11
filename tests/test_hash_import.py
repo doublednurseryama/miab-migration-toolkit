@@ -273,6 +273,16 @@ class HashImportTests(unittest.TestCase):
         self.assertEqual(result["result_counts"], {"changed_concurrently": 1})
         self.assertEqual(t.rows["alpha@one.invalid"]["attributes"]["imap_access"], "1")
 
+    def test_webmail_gate_is_checked_on_import_and_rollback(self):
+        address = "alpha@one.invalid"
+        self.plan[address]["sogo_access"] = "0"
+        t = self.target(**{address: row({**GATED, "sogo_access": "1"}, H1)})
+        result = hi.run(t, self.plan, self.hashes, self.receipts, execute=True)
+        self.assertEqual(result["result_counts"]["gate_state_differs_from_plan"], 1)
+        t.before_swap = lambda account: t.rows[account]["attributes"].update(sogo_access="0")
+        result = hi.run(t, self.plan, self.hashes, self.receipts, execute=True, mode="rollback")
+        self.assertEqual(result["result_counts"], {"changed_concurrently": 1})
+
     def test_unsafe_receipt_directory_refused(self):
         self.receipts.mkdir(mode=0o755)
         self.receipts.chmod(0o755)

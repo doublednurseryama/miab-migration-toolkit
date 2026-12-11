@@ -83,7 +83,7 @@ All methods remain available; the plan records one per account and the owner cho
 | `coordinated_rotation` | service accounts, rotated with their consumers | planned |
 | `mailcow_shared_no_login` | `shared=1` mailbox without login | lab-verified |
 
-Lab result (CI run 48846462031, docs/MAILCOW-LAB.md): steps 3–4 and 7 passed for SHA512-CRYPT over IMAP, POP3, SMTP and DAV, together with the forced change and flag release; `VERIFIED_IMPORT_SCHEMES` is now {SHA512-CRYPT}. The later P8 run 48857004856 covered the UI hash rewrite and rollback (steps 5–6). SOGo web SSO, ManageSieve and EAS remain open. When domains are created, SOGo must be restarted (`restart_sogo=1`), or DAV answers 403.
+Lab result (CI run 48846462031, docs/MAILCOW-LAB.md): steps 3–4 and 7 passed for SHA512-CRYPT over IMAP, POP3, SMTP and DAV, together with the forced change and flag release; `VERIFIED_IMPORT_SCHEMES` is now {SHA512-CRYPT}. The later P8 run 48857004856 covered the UI hash rewrite and rollback (steps 5–6). Later hosted labs verified SOGo web SSO, ManageSieve and ActiveSync authentication. Full ActiveSync synchronization remains open. When domains are created, SOGo must be restarted (`restart_sogo=1`), or DAV answers 403.
 
 ## Forced change on first login (owner requirement)
 
