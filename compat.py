@@ -14,7 +14,7 @@ import sys
 from inventory import UnsupportedSchema, classify_aliases, inventory_with_facts, _domain
 from snapshot import snapshot_checks
 from storage_inventory import storage_inventory
-from target_inventory import summarize, target_facts
+from target_inventory import alias_domain_matches, summarize, target_facts
 
 STATUSES = ("ok", "info", "action_required", "decision_required", "unknown", "blocker")
 # Lab-verified only (docs/MAILCOW-LAB.md, CI run 48846462031, mailcow 2026-11b @ 4721f2e): a MIAB-format
@@ -110,7 +110,7 @@ def compare(src, tgt):
                multi_target=alias_counts["domain_alias_multi_target"])
     else:
         same = sum(1 for a, t in src_domain_aliases.items()
-                   if (t_alias_domains.get(a) or {}).get("target_domain") == t)
+                   if a in t_alias_domains and alias_domain_matches(t_alias_domains[a], t))
         differ = sum(1 for a in src_domain_aliases if a in t_alias_domains) - same
         todo = len(src_domain_aliases) - same - differ
         multi = alias_counts["domain_alias_multi_target"]

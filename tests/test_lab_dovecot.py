@@ -11,9 +11,12 @@ hashes as MIAB stores them. It does not prove the full mailcow login path
 import json
 import os
 from pathlib import Path
+import shlex
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -55,6 +58,7 @@ class DovecotLabTests(unittest.TestCase):
         cls.lab.add_user("dst-bravo@one.invalid")
         cls.lab.add_user("dst-fresh@one.invalid", create_maildir=False)
         cls.lab.add_user("dst-inbox@one.invalid")
+        cls.lab.add_user("dst-ssh@one.invalid")
         cls.lab.add_user("dst-flags@one.invalid")
         cls.lab.add_user("src-hyb@one.invalid")
         cls.lab.add_user("dst-hyb@one.invalid", create_maildir=False)
@@ -103,6 +107,80 @@ class DovecotLabTests(unittest.TestCase):
         # ... and backup refuses a destination with its own INBOX history (Dovecot 2.3.21:
         # "INBOX can't be deleted"), so once sync -1 has run, never switch to backup.
         self.assertNotEqual(self.dsync("backup", "dst-alpha@one.invalid", "src-alpha@one.invalid").returncode, 0)
+
+    @unittest.skipUnless(os.environ.get("MIAB_LAB_SSH") == "1", "requires the disposable OpenSSH lab")
+    def test_sync_over_restricted_ssh(self):
+        with tempfile.TemporaryDirectory(prefix="miab-ssh-", dir="/run") as directory:
+            work = Path(directory)
+            for key in ("host", "client", "untrusted"):
+                subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(work / key)],
+                               check=True, timeout=10)
+            command = shlex.join([sys.executable, str(WRAPPER), "--allowlist", str(self.allow),
+                                  "--doveadm-config", str(self.lab.conf)])
+            keys = work / "authorized_keys"
+            keys.write_text(f'restrict,from="127.0.0.1",command="{command}" '
+                            + (work / "client.pub").read_text())
+            keys.chmod(0o600)
+            with socket.socket() as candidate:
+                candidate.bind(("127.0.0.1", 0))
+                port = candidate.getsockname()[1]
+            for name, key in (("known_hosts", "host"), ("wrong_hosts", "untrusted")):
+                public_key = " ".join((work / f"{key}.pub").read_text().split()[:2])
+                (work / name).write_text(f"[127.0.0.1]:{port} {public_key}\n")
+            config = work / "sshd_config"
+            config.write_text(f"""Port {port}
+ListenAddress 127.0.0.1
+AddressFamily inet
+HostKey {work / "host"}
+PidFile {work / "sshd.pid"}
+AuthorizedKeysFile {keys}
+PermitRootLogin forced-commands-only
+AllowUsers root
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM yes
+DisableForwarding yes
+PermitTTY no
+""")
+            daemon_log = work / "sshd.log"
+            daemon = subprocess.Popen(["/usr/sbin/sshd", "-D", "-E", str(daemon_log), "-f", str(config)],
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+            try:
+                for _ in range(50):
+                    if daemon.poll() is not None:
+                        self.fail(daemon_log.read_text())
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                            break
+                    except OSError:
+                        time.sleep(0.1)
+                else:
+                    self.fail("isolated sshd did not start")
+                ssh = ["ssh", "-F", "/dev/null", "-p", str(port), "-i", str(work / "client"),
+                       "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
+                       "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ConnectTimeout=5"]
+                trusted = ssh + ["-o", f"UserKnownHostsFile={work / 'known_hosts'}", "root@127.0.0.1"]
+                for remote in (["pwd"], ["doveadm", "dsync-server", "-u", "src-bravo@one.invalid"]):
+                    denied = subprocess.run([*trusted, *remote], capture_output=True, timeout=15)
+                    self.assertEqual(denied.returncode, 1, denied.stderr)
+                    self.assertIn(b"dsync access denied", denied.stderr)
+                untrusted = ssh + ["-o", f"UserKnownHostsFile={work / 'wrong_hosts'}", "root@127.0.0.1"]
+                denied = subprocess.run([*untrusted, "pwd"], capture_output=True, timeout=15)
+                self.assertEqual(denied.returncode, 255, denied.stderr)
+                self.assertIn(b"Host key verification failed", denied.stderr)
+                sync = subprocess.run(["doveadm", "-c", str(self.lab.conf), "sync", "-1", "-R",
+                                       "-u", "dst-ssh@one.invalid", *trusted,
+                                       "doveadm", "dsync-server", "-u", "src-alpha@one.invalid"],
+                                      capture_output=True, timeout=40)
+                self.assertEqual(sync.returncode, 0, sync.stderr)
+                result = self.compare("src-alpha@one.invalid", "dst-ssh@one.invalid")
+                self.assertEqual((result["verdict"], result["messages_compared"], result["extra_on_target"]),
+                                 ("consistent_messages", 4, 0))
+            finally:
+                if daemon.poll() is None:
+                    daemon.terminate()
+                daemon.wait(timeout=10)
 
     def test_1b_backup_only_into_unmaterialized_storage(self):
         # Never-materialized destination storage: backup mirrors the source.

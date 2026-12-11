@@ -31,6 +31,10 @@ A synthetic MIAB-style source Dovecot 2.3 and mailcow 2026-11b, over real SSH (d
 
 **Pull (`ssh-dsync`, selectable) requires an SSH client in `dovecot-mailcow`, which the stock image lacks.** The target Dovecot pulls with `doveadm sync -1 -R -u {ACCOUNT} ssh … {SOURCE_SSH_USER}@{SOURCE_HOST} doveadm dsync-server -u {ACCOUNT}`. On mailcow, run it inside the Dovecot container (`docker compose exec -T dovecot-mailcow …`) with the key and `known_hosts` mounted read-only. SSH runs with `BatchMode`, `IdentitiesOnly` and strict host-key checking.
 
+The SSH follow-up adds a disposable hosted test with a separate loopback-only daemon, ephemeral keys and a forced command. It exercises a successful transfer, denial for a non-allowlisted account and unrelated command, and rejection of a mismatched host key. The fixture requires `MIAB_LAB_SSH=1` in addition to the Dovecot lab opt-in. Hosted validation is tracked on the SSH lab branch.
+
+The first hosted transport test observed Dovecot 2.3 appending one literal `dsync-server` token to the end of the SSH request. The wrapper recognizes that exact protocol form and still executes a fixed argument vector after checking the allowlist.
+
 On the source (only after approval), a dedicated key is restricted in `authorized_keys`:
 
 ```

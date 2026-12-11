@@ -1,6 +1,6 @@
 # MIAB Migration Toolkit
 
-**Status: Experimental development — read-only, offline inventory and compatibility report; not ready for production migration.**
+**Status: Experimental development — offline inventory and compatibility reporting, with credential writes restricted to synthetic labs.**
 
 Start with [current status](docs/STATUS.md) and [agent onboarding](AGENTS.md).
 
@@ -14,7 +14,7 @@ python3 miabmig.py nextcloud --db /path/to/owncloud.db [--miab-db /path/to/users
 python3 miabmig.py gate /private/runs/run-B [--decisions /private/decisions.json] [--verify-details /private/verify.json]   # advisory go/no-go
 python3 miabmig.py verify-messages --source-dir /private/exports/src --target-dir /private/exports/tgt [--out /private/messages.json]
 python3 miabmig.py backup-chain --listing /private/backup-file-names.txt   # Duplicity chain from names only
-sudo python3 miabmig.py hash-import --plan /private/plan.json --source-db /private/users.sqlite --mailcow-dir /opt/mailcow-dockerized --receipt-dir /private/receipts [--execute]   # LAB ONLY
+sudo python3 miabmig.py hash-import --plan /private/plan.json --source-db /private/users.sqlite --mailcow-dir /private/disposable-lab/mailcow --receipt-dir /private/receipts [--execute]   # LAB ONLY
 python3 miabmig.py diff /private/runs/run-A /private/runs/run-B   # aggregate drift between rehearsals
 python3 miabmig.py run --db /path/to/users.sqlite --api-dir /path/to/private/mailcow-snapshot --run-root /private/runs [--mailboxes-root ... [--sieve-root ...]]
 python3 inventory.py --db /path/to/users.sqlite [--mailboxes-root /path/to/mail/mailboxes]
@@ -26,7 +26,7 @@ python3 verify_sync.py --source-root /path/to/source/mailboxes-copy --target-roo
 python3 sync_plan.py --db /path/to/users.sqlite --api-dir /path/to/private/mailcow-snapshot --mailboxes-root /path/to/mail/mailboxes --out /private/path/sync.json
 ```
 
-Use only an authorized, consistent administrator-prepared database snapshot. Reports contain aggregate counts and status labels, not account identifiers, domains or credential values. No target writes or network calls are implemented.
+Use only an authorized, consistent administrator-prepared database snapshot. Reports contain aggregate counts and status labels, not account identifiers, domains or credential values. Inventory runs offline. The credential write commands are scoped to synthetic lab workflows.
 
 The target snapshot is a private directory of saved mailcow GET responses taken with a **read-only** API key: `version.json` (`/api/v1/get/status/version`), `domain_all.json` (`/api/v1/get/domain/all`), `mailbox_all.json` (`/api/v1/get/mailbox/all`), `alias_all.json` (`/api/v1/get/alias/all`) and `alias_domain_all.json` (`/api/v1/get/alias-domain/all`). These files contain real identities: keep them outside Git (`reports/` is ignored), restrict permissions and delete them after use. A missing file makes the dependent checks `unknown`.
 

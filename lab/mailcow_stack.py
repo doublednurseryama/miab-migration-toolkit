@@ -72,8 +72,11 @@ results only. Needs root (Docker), git, Duplicity and GnuPG. Never point it
 at real hosts or data.
 """
 import argparse
+import socket
+import base64
 import email.utils
 import http.cookiejar
+import http.client
 import imaplib
 import json
 import mailbox
@@ -110,6 +113,71 @@ DOMAIN = "lab.test"
 FETCH_FIELDS = "mailbox uid guid size.virtual flags hdr.message-id"
 
 
+def sieve_capabilities(stream):
+    """Read the quoted capability lines and terminal status of the lab server."""
+    capabilities = {}
+    for _ in range(32):
+        line = stream.readline(4097)
+        if re.fullmatch(rb'OK(?: "[^"\r\n]*")?\r\n', line, re.I):
+            return capabilities
+        match = re.fullmatch(rb'"([A-Z0-9-]+)"(?: "([^"\r\n]*)")?\r\n', line, re.I)
+        if not match or len(line) > 4096:
+            break
+        capabilities[match[1].upper()] = (match[2] or b"").upper().split()
+    raise ValueError("invalid ManageSieve capabilities")
+
+
+def sieve_auth_outcome(line):
+    if len(line) <= 4096 and re.fullmatch(rb'OK(?: "[^"\r\n]*")?\r\n', line, re.I):
+        return "ok", "authentication accepted"
+    if re.fullmatch(rb'NO "(?:Authentication|Authorization) failed\.?"\r\n', line, re.I):
+        return "refused", "authentication denied"
+    return "error", "unexpected authentication reply"
+FETCH_FIELDS = "mailbox uid guid size.virtual flags hdr.message-id"
+
+
+class LabWebRedirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self):
+        self.hops = []
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        destination = urllib.parse.urlsplit(newurl)
+        if destination.scheme != "https" or destination.netloc != HOST:
+            raise ValueError("redirect left the disposable HTTPS lab")
+        self.hops.append((urllib.parse.urlsplit(req.full_url).path, destination.path))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def web_csrf(html):
+    match = re.search(r"csrf_token\W{1,6}([0-9a-f]{64})", html)
+    return match.group(1) if match else ""
+
+
+def sogo_login_form(html, user, password):
+    # The pinned mailcow template renders the initial public login without a CSRF token.
+    if 'name="login_user"' not in html or 'name="pass_user"' not in html:
+        raise ValueError("mailcow login form missing")
+    form = {"login_user": user, "pass_user": password}
+    csrf = web_csrf(html)
+    if csrf:
+        form["csrf_token"] = csrf
+    return urllib.parse.urlencode(form).encode()
+
+
+def sogo_web_result(user, status, url, content_type, hops):
+    if ("/sogo-auth.php", "/") in hops:
+        return "refused", "mailcow declined the SSO handoff"
+    path = urllib.parse.unquote(urllib.parse.urlsplit(url).path)
+    view = path.removeprefix(f"/SOGo/so/{user}/").split("/", 1)[0]
+    if (("/sogo-auth.php", "/SOGo/so/") in hops and status == 200 and content_type == "text/html"
+            and view in ("Mail", "Calendar", "Contacts")):
+        return "ok", "authenticated SOGo module loaded"
+    module_url = path.startswith("/SOGo/so/")
+    handoff = ("/sogo-auth.php", "/SOGo/so/") in hops
+    return "error", f"unexpected SOGo web response: HTTP {status}, handoff={handoff}, module_url={module_url}"
+FETCH_FIELDS = "mailbox uid guid size.virtual flags hdr.message-id"
+
+
 class LabCommandError(RuntimeError):
     pass
 
@@ -124,6 +192,7 @@ class Lab:
                    for name in ("gated", "open", "temp", "new", "wrong", "api_hash", "later_g", "later_o", "alias")}
         self.src_hash = {}
         self.ca = None
+        self.project = "miablab-" + secrets.token_hex(16)
 
     # ---- helpers -------------------------------------------------------
     def secrets(self):
@@ -152,7 +221,8 @@ class Lab:
         return r
 
     def compose(self, *args, input_text=None, check=True):
-        return self.sh("docker", "compose", *args, input_text=input_text, check=check)
+        return self.sh(*hash_import.lab_compose(self.mc.resolve(), self.project), *args,
+                       input_text=input_text, check=check)
 
     def dovecot(self, *args, input_text=None, check=True):
         return self.compose("exec", "-T", "dovecot-mailcow", *args, input_text=input_text, check=check)
@@ -171,12 +241,19 @@ class Lab:
 
     # ---- P1 ------------------------------------------------------------
     def up(self):
+        hash_import.check_docker_environment()
         self.work.mkdir(parents=True, exist_ok=True)
-        if not self.mc.exists():
-            self.sh("git", "init", "-q", str(self.mc), cwd=self.work)
-            self.sh("git", "remote", "add", "origin", "https://github.com/mailcow/mailcow-dockerized.git")
-            self.sh("git", "fetch", "-q", "--depth", "1", "origin", MAILCOW_COMMIT)
-            self.sh("git", "checkout", "-q", "FETCH_HEAD")
+        if self.mc.exists() or self.mc.is_symlink():
+            raise LabCommandError("synthetic target requires a fresh mailcow checkout")
+        self.sh("git", "init", "-q", str(self.mc), cwd=self.work)
+        self.sh("git", "remote", "add", "origin", "https://github.com/mailcow/mailcow-dockerized.git")
+        self.sh("git", "fetch", "-q", "--depth", "1", "origin", MAILCOW_COMMIT)
+        self.sh("git", "checkout", "-q", "FETCH_HEAD")
+        env_file = self.mc / ".env"
+        if not env_file.exists() and not env_file.is_symlink():
+            env_file.symlink_to("mailcow.conf")
+        if not env_file.is_symlink() or env_file.resolve() != (self.mc / "mailcow.conf").resolve():
+            raise LabCommandError("unexpected Compose environment file")
         # ENABLE_IPV6=false skips mailcow's IPv6/daemon.json configuration (runners have no IPv6).
         env = dict(os.environ, MAILCOW_HOSTNAME=HOST, MAILCOW_TZ="UTC", SKIP_CLAMD="y", ENABLE_IPV6="false")
         r = subprocess.run(["./generate_config.sh", "--dev"], cwd=self.mc, env=env, input="y\n", text=True,
@@ -187,12 +264,17 @@ class Lab:
         for key, value in {"SKIP_LETS_ENCRYPT": "y", "SKIP_IP_CHECK": "y", "SKIP_HTTP_VERIFICATION": "y",
                            "SKIP_FTS": "y", "SKIP_OLEFY": "y", "API_KEY": self.api_key,
                            "API_ALLOW_FROM": "0.0.0.0/0,::/0", "ENABLE_IPV6": "false",
+                           "COMPOSE_PROJECT_NAME": self.project,
                            # run 48844378464: unbound's healthcheck (external DNS) failed on the runner
                            "SKIP_UNBOUND_HEALTHCHECK": "y"}.items():
             conf = re.sub(rf"^#?\s*{key}=.*$", f"{key}={value}", conf, flags=re.M) if re.search(
                 rf"^#?\s*{key}=", conf, re.M) else conf + f"\n{key}={value}\n"
         (self.mc / "mailcow.conf").write_text(conf)
         os.chmod(self.mc / "mailcow.conf", 0o600)
+        self.private_json(self.mc / hash_import.LAB_OVERRIDE, {"services": {
+            service: {"labels": {hash_import.LAB_LABEL: self.project}}
+            for service in hash_import.LAB_SERVICES
+        }})
         hosts = Path("/etc/hosts")
         if HOST not in hosts.read_text():
             with hosts.open("a") as f:
@@ -205,6 +287,14 @@ class Lab:
                 {"phase": "P1", "event": "compose_up_retried", "first_error": self.redact(str(first))[-600:]})
             time.sleep(30)
             self.compose("up", "-d")
+        self.private_json(self.mc / hash_import.LAB_BINDING, {
+            "project": self.project,
+            "files": hash_import.lab_file_digests(self.mc),
+            "config": hash_import.digest(json.loads(self.compose("config", "--format", "json").stdout)),
+            "engine": self.sh(*hash_import.DOCKER, "info", "--format", "{{.ID}}").stdout.strip(),
+            "containers": {service: self.compose("ps", "--no-trunc", "-q", service).stdout.strip()
+                           for service in hash_import.LAB_SERVICES},
+        })
         self.ca = self.mc / "data" / "assets" / "ssl" / "cert.pem"
         deadline = time.time() + 900
         while time.time() < deadline:
@@ -463,51 +553,44 @@ class Lab:
         return "error", detail
 
     def sieve(self, user, password):
-        """ManageSieve (RFC 5804) on 4190: STARTTLS, then AUTHENTICATE PLAIN."""
-        import base64
-        import socket
-
-        def answer(f):
-            while True:
-                line = f.readline()
-                if not line:
-                    raise OSError("connection closed")
-                if line[:2] in (b"OK", b"NO") or line[:3] == b"BYE":
-                    return line.strip()
+        """Authenticate only after STARTTLS verifies the disposable lab's certificate."""
         try:
-            raw = socket.create_connection(("127.0.0.1", 4190), timeout=20)
-            answer(raw.makefile("rb"))
-            raw.sendall(b"STARTTLS\r\n")
-            if not answer(raw.makefile("rb")).startswith(b"OK"):
-                return "error", "starttls refused"
-            tls = self._loose().wrap_socket(raw, server_hostname=HOST)
-            f = tls.makefile("rb")
-            answer(f)  # capabilities are sent again after STARTTLS
-            token = base64.b64encode(b"\0" + user.encode() + b"\0" + password.encode())
-            tls.sendall(b'AUTHENTICATE "PLAIN" "' + token + b'"\r\n')
-            last = answer(f)
-            if last.startswith(b"OK"):
-                tls.sendall(b"LOGOUT\r\n")
-                tls.close()
-                return "ok", ""
-            tls.close()
-            return ("refused" if last.startswith(b"NO") else "error"), last[:120].decode("ascii", "replace")
-        except (OSError, ssl.SSLError) as e:
-            return "error", f"{type(e).__name__}: {e}"[:200]
+            with socket.create_connection(("127.0.0.1", 4190), timeout=20) as plain:
+                with plain.makefile("rb") as stream:
+                    if b"STARTTLS" not in sieve_capabilities(stream):
+                        return "error", "STARTTLS unavailable"
+                    plain.sendall(b"STARTTLS\r\n")
+                    if sieve_auth_outcome(stream.readline(4097))[0] != "ok":
+                        return "error", "STARTTLS rejected"
+                with self.tls().wrap_socket(plain, server_hostname=HOST) as secure:
+                    with secure.makefile("rb") as stream:
+                        if b"PLAIN" not in sieve_capabilities(stream).get(b"SASL", []):
+                            return "error", "SASL PLAIN unavailable after TLS"
+                        auth = base64.b64encode(f"\0{user}\0{password}".encode())
+                        secure.sendall(b'AUTHENTICATE "PLAIN" "' + auth + b'"\r\n')
+                        return sieve_auth_outcome(stream.readline(4097))
+        except (OSError, ValueError) as exc:
+            return "error", type(exc).__name__
 
     def eas(self, user, password):
-        """ActiveSync OPTIONS through nginx auth_request (sogo-auth.php, service EAS)."""
-        token = __import__("base64").b64encode(f"{user}:{password}".encode()).decode()
-        req = urllib.request.Request(f"https://{HOST}/Microsoft-Server-ActiveSync", method="OPTIONS",
-                                     headers={"Authorization": f"Basic {token}"})
+        """Check authenticated ActiveSync capability negotiation on the disposable stack."""
+        token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+        client = http.client.HTTPSConnection(HOST, timeout=20, context=self.tls())
         try:
-            with urllib.request.urlopen(req, timeout=30, context=self.tls()) as r:
-                versions = r.headers.get("MS-ASProtocolVersions", "")
-                return ("ok" if r.status == 200 and versions else "error"), f"status={r.status} versions={versions}"
-        except urllib.error.HTTPError as e:
-            return ("refused" if e.code == 401 else "error"), f"status={e.code}"
-        except OSError as e:
-            return "error", f"{type(e).__name__}: {e}"[:200]
+            # An explicit connection prevents forwarding credentials on redirects.
+            client.request("OPTIONS", "/Microsoft-Server-ActiveSync",
+                           headers={"Authorization": f"Basic {token}"})
+            response = client.getresponse()
+            if (response.status == 200 and response.getheader("MS-ASProtocolVersions")
+                    and response.getheader("MS-ASProtocolCommands")):
+                return "ok", "ActiveSync protocol versions and commands advertised"
+            if response.status == 401:
+                return "refused", "HTTP 401"
+            return "error", f"unexpected ActiveSync response: HTTP {response.status}"
+        except (OSError, http.client.HTTPException) as exc:
+            return "error", type(exc).__name__
+        finally:
+            client.close()
 
     def web(self):
         """A mailcow UI session: returns (page, token, login). login(user, pw) -> final URL path after redirects."""
@@ -539,6 +622,26 @@ class Lab:
         except urllib.error.HTTPError as e:
             return "refused", f"status={e.code}"
         return ("ok" if path.startswith(f"/SOGo/so/{user}") else "refused"), f"path={path.split('/', 4)[:4]}"
+
+    def sogo_session(self, user, password):
+        """Follow mailcow's web SSO handoff using a new synthetic browser session."""
+        redirect = LabWebRedirect()
+        try:
+            opener = urllib.request.build_opener(redirect, urllib.request.ProxyHandler({}),
+                                                 urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+                                                 urllib.request.HTTPSHandler(context=self.tls()))
+            root = f"https://{HOST}/"
+            with opener.open(root, timeout=20) as response:
+                data = sogo_login_form(response.read(1024 * 1024).decode("utf-8", "replace"), user, password)
+            with opener.open(root, data=data, timeout=20) as response:
+                if response.status != 200:
+                    return "error", "unexpected mailcow login response"
+            route = "sogo-auth.php?" + urllib.parse.urlencode({"login": user})
+            with opener.open(root + route, timeout=20) as response:
+                return sogo_web_result(user, response.status, response.geturl(), response.headers.get_content_type(),
+                                       redirect.hops)
+        except (OSError, ValueError) as exc:
+            return "error", type(exc).__name__
 
     def sogo_direct(self, user, password):
         """SOGo's own login form; mailcow sets random SOGo passwords, so this should never succeed."""
@@ -579,7 +682,8 @@ class Lab:
         landed = login(o, self.pw["open"])
         self.check("P4", "preserved_hash_ui_login_lands_in_sogo", landed.startswith(f"/SOGo/so/{o}"),
                    path=landed.split("/", 4)[:4])
-        self.expect("P4", "preserved_hash_sogo_web_sso", lambda u, _p: self.sogo_web(page, u), o, "", "ok")
+        self.expect("P4", "preserved_hash_sogo_web_sso", self.sogo_session, o, self.pw["open"], "ok")
+        self.expect("P4", "wrong_password_sogo_web_refused", self.sogo_session, o, self.pw["wrong"], "refused")
         self.expect("P4", "sogo_direct_login_not_available", self.sogo_direct, o, self.pw["open"], "refused")
         self.expect("P4", "wrong_password_imap_refused", self.imap, o, self.pw["wrong"], "refused")
         self.expect("P4", "temporary_api_password_replaced", self.imap, o, self.pw["temp"], "refused")
@@ -711,10 +815,7 @@ class Lab:
 class _NoFlush(hash_import.ComposeTarget):
     """Rollback without the cache flush and kick, to measure what the flush prevents."""
     def flush(self):
-        pass
-
-    def kick(self, address):
-        return False
+        raise hash_import.ImportRefused("synthetic cache flush failure")
 
 
 class _StopBeforeSecond(hash_import.ComposeTarget):
@@ -774,10 +875,12 @@ def _p8(lab):
     held.starttls(ssl_context=lab._loose())
     held.login(g, lab.pw["new"])
     r = run(plan_g, _NoFlush(lab.mc))
-    lab.check("P8", "rollback_verified", r["result_counts"] == {"rolled_back_verified": 1}, counts=r["result_counts"])
+    lab.check("P8", "rollback_blocked_until_cache_flush", r["stopped_early"] and not r["cache_flushed"],
+              counts=r["result_counts"])
     lab.expect("P8", "auth_cache_masks_rollback_without_flush", lab.imap, g, lab.pw["new"], "ok")
-    t.flush()
-    lab.check("P8", "kick_accepted", t.kick(g))
+    recovered = run(plan_g, t)
+    lab.check("P8", "recovery_flush_and_kick_accepted", recovered["recovery_flush"]
+              and recovered["kicked"] == 1 and not recovered["stopped_early"] and not recovered["refused"])
     time.sleep(3)
     try:
         held.noop()
@@ -792,6 +895,7 @@ def _p8(lab):
     landed = login(g, lab.pw["gated"])
     lab.check("P8", "after_rollback_ui_login_not_sent_to_sogo", not landed.startswith("/SOGo/"),
               path=landed.split("/", 4)[:4])
+    lab.expect("P8", "rollback_forced_change_blocks_sogo_web", lab.sogo_session, g, lab.pw["gated"], "refused")
     lab.expect("P8", "source_password_gated_again_imap", lab.imap, g, lab.pw["gated"], "refused")
     state, _ = lab.api().mailbox(g)
     lab.check("P8", "forced_change_and_gate_restored", state["force_pw_update"] == "1"
@@ -820,12 +924,13 @@ def _p8(lab):
          "params": {"force_pw_update": 0, "credential": "preserve_source_hash"}}]})
     t.flush()
     lab.expect("P8", "later_password_works_before_interrupted_run", lab.imap, o, lab.pw["later_o"], "ok")
+    before_receipts = set(receipts.glob("hash-rollback-*.json"))
     try:
         run(plan_both, _StopBeforeSecond(lab.mc))
         interrupted = False
     except KeyboardInterrupt:
         interrupted = True
-    last = sorted(receipts.glob("hash-rollback-*.json"), key=lambda f: f.stat().st_mtime_ns)[-1]
+    last, = set(receipts.glob("hash-rollback-*.json")) - before_receipts
     rec = json.loads(last.read_text())
     lab.check("P8", "interrupted_run_recorded_and_flushed", interrupted and rec["interrupted"]
               and rec["cache_flushed"] and (receipts / hash_import.MARKER).exists(), counts=rec["result_counts"])
@@ -878,7 +983,8 @@ def _p9(lab):
                        check=True)
     hostkey = root / "ssh_host_ed25519_key"
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(hostkey)], check=True)
-    net = json.loads(lab.sh("docker", "network", "inspect", "mailcowdockerized_mailcow-network").stdout)[0]
+    net = json.loads(lab.sh(*hash_import.DOCKER, "network", "inspect",
+                            f"{lab.project}_mailcow-network").stdout)[0]
     ipam = [c for c in net["IPAM"]["Config"] if ":" not in c.get("Subnet", "")][0]
     subnet = ipam["Subnet"]
     # mailcow's compose file sets only the subnet; Docker then uses the first host address as gateway

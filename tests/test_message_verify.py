@@ -1,5 +1,7 @@
 """Message-level verification and dsync transport/forced-command logic (no Dovecot needed)."""
+from contextlib import redirect_stdout
 import datetime
+import io
 import json
 import os
 from pathlib import Path
@@ -7,7 +9,7 @@ import sys
 import tempfile
 import unittest
 
-from message_verify import ExportError, compare_dirs, parse_export
+from message_verify import ExportError, compare_dirs, main, parse_export
 import synthetic
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -34,6 +36,26 @@ class MessageVerifyTests(unittest.TestCase):
         (self.tgt / "alpha@one.invalid.tsv").write_text(SRC.replace(" \\Recent", ""))
         summary, details = compare_dirs(self.src, self.tgt)
         self.assertEqual((summary["verdict"], summary["messages_compared"]), ("consistent_messages", 4))
+
+    def test_requested_source_export_missing(self):
+        (self.tgt / "alpha@one.invalid.tsv").write_text(SRC)
+        missing = "bravo@one.invalid"
+        (self.tgt / f"{missing}.tsv").write_text(HEADER)
+        for accounts, expected_messages in (([missing], 0), (["alpha@one.invalid", missing], 4)):
+            with self.subTest(accounts=accounts):
+                summary, details = compare_dirs(self.src, self.tgt, accounts)
+                self.assertEqual(summary["verdict"], "mismatch")
+                self.assertEqual(summary["accounts_missing_export_on_source"], 1)
+                self.assertEqual(summary["messages_compared"], expected_messages)
+                self.assertNotIn(missing, json.dumps(summary))
+                self.assertEqual(details, [{"account": missing,
+                                            "issues": [{"issue": "source_export_missing"}]}])
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            status = main(["--source-dir", str(self.src), "--target-dir", str(self.tgt),
+                           "--account", "ALPHA@ONE.INVALID", "--account", missing])
+        self.assertEqual(status, 1)
+        self.assertEqual(json.loads(stdout.getvalue())["verdict"], "mismatch")
 
     def test_mismatches(self):
         tgt = HEADER + ("INBOX\t1\tg1\t100\t\t<1@synth.invalid>\n"           # flag lost
