@@ -486,6 +486,29 @@ def run(lab, fetch_fields, host, base_domain):
         if folder is None:
             time.sleep(3)
     check("imported_sieve_rule_files_delivery", folder == "Lab-Filtered", folder=folder)
+
+    # External inbound SMTP (`miabmig inbound-smtp-test`) from outside mailcow's trusted networks: a container on
+    # Docker's default bridge reaches the published port 25 through the host, as a remote MTA would.
+    inbound = work / "inbound"
+    inbound.mkdir(mode=0o700, exist_ok=True)
+    r = subprocess.run(["docker", "run", "--rm", "--add-host", f"{host}:host-gateway", "-v", f"{ROOT}:/t:ro",
+                        "-v", f"{inbound}:/w", "python:3.12-alpine", "python", "-B", "/t/miabmig.py",
+                        "inbound-smtp-test", "--host", host, "--recipient", h2, "--recipient", f"team@{RDOM}",
+                        "--expect-reject", f"nobody@{RDOM}", "--relay-probe", "probe@elsewhere.invalid",
+                        "--out", "/w/inbound.json"], capture_output=True, text=True, timeout=600)
+    res = json.loads((inbound / "inbound.json").read_text()) if (inbound / "inbound.json").exists() else {}
+    sm = res.get("summary", {})
+    check("cli_inbound_smtp_as_expected_from_outside", r.returncode == 0 and sm.get("verdict") == "inbound_as_expected",
+          rc=r.returncode, tls=sm.get("tls"), accepted=sm.get("recipients_accepted"),
+          unknown_rejected=sm.get("unknown_rejected"), relay_refused=sm.get("relay_refused"),
+          deferred=sm.get("deferred"), stderr=lab.redact(r.stderr)[-300:])
+    codes = {d["kind"]: d.get("code") for d in res.get("details", [])}
+    check("inbound_unknown_user_and_relay_refused_5xx", all(isinstance(codes.get(k), int) and 500 <= codes[k] < 600
+                                                            for k in ("expect_reject", "relay_probe")), codes=codes)
+    ids = {d["address"]: d.get("message_id") for d in res.get("details", []) if d["kind"] == "recipient"}
+    check("inbound_mail_delivered_into_mailboxes", bool(ids.get(h2)) and wait_for(lab, h2, ids[h2])
+          and bool(ids.get(f"team@{RDOM}")) and wait_for(lab, h1, ids[f"team@{RDOM}"])
+          and wait_for(lab, h2, ids[f"team@{RDOM}"]))
     shutil.rmtree(srcroot, ignore_errors=True)
 
 
