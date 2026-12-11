@@ -14,6 +14,7 @@ unverified step; alias goto is comma separated; "@domain" is a catch-all;
 an alias domain maps the same local part to its target domain.
 """
 import argparse
+from collections import Counter
 import datetime
 import hashlib
 import json
@@ -53,9 +54,11 @@ class InputError(ValueError):
 
 
 def load_inputs(path=None):
-    """Private operator inputs: {"domains": {name: {maxquota_mib, defquota_mib, quota_mib, mailboxes, aliases}}}."""
+    """Private operator inputs: {"domains": {name: {maxquota_mib, defquota_mib, quota_mib, mailboxes, aliases}},
+    "sender_acl_remove": [{"mailbox": ..., "entry": ...}]}. The optional removal list is the explicit
+    owner approval to remove a target send-as permission; without it existing permissions are kept."""
     if path is None:
-        return {"domains": {}}
+        return {"domains": {}, "sender_acl_remove": []}
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     domains = data.get("domains") if isinstance(data, dict) else None
     if not isinstance(domains, dict):
@@ -69,7 +72,13 @@ def load_inputs(path=None):
         if not limits["defquota_mib"] <= limits["maxquota_mib"] <= limits["quota_mib"]:
             raise InputError("need defquota_mib <= maxquota_mib <= quota_mib")
         clean[name.lower()] = {k: limits[k] for k in DOMAIN_INPUT_KEYS}
-    return {"domains": clean}
+    removals = data.get("sender_acl_remove", [])
+    if not isinstance(removals, list) or not all(
+            isinstance(r, dict) and set(r) == {"mailbox", "entry"}
+            and all(isinstance(v, str) and v.strip() for v in r.values()) for r in removals):
+        raise InputError("sender_acl_remove must be a list of {mailbox, entry}")
+    return {"domains": clean,
+            "sender_acl_remove": [{k: v.strip().lower() for k, v in r.items()} for r in removals]}
 
 
 def _worse(a, b):
@@ -118,7 +127,8 @@ class Planner:
     def __init__(self, src, tgt, domains=None, accounts=None, policy=None, inputs=None):
         self.src, self.tgt = src, tgt
         self.policy = policy or load_policy()
-        self.inputs = inputs or {"domains": {}}
+        self.inputs = dict({"domains": {}, "sender_acl_remove": []}, **(inputs or {}))
+        self.sender_acl_review = []
         self.actions, self.index = [], {}
         self.domains_filter = {d.lower() for d in domains or []}
         self.accounts_filter = {a.lower() for a in accounts or []}
@@ -134,6 +144,59 @@ class Planner:
         self.actions.append(action)
         self.index[key] = action["id"]
         return action["id"]
+
+    @staticmethod
+    def _covers(acl, address):
+        return address in acl or "*" in acl or f"@{_domain(address)}" in acl
+
+    def _sender_acl(self, sender, alias, alias_id, users, t_mailboxes, mailbox_ids):
+        """Grant `sender` send-as for `alias` (MIAB permitted_senders). Lab P10: mailcow's sender_acl
+        replaces the whole list, so the apply is a union that keeps every existing entry."""
+        obj = f"{sender}|{alias}"
+        if sender not in users:
+            self.add("edit_mailbox_sender_acl", obj, status="needs_decision",
+                     reason="permitted_sender_not_a_source_mailbox")
+            return
+        acl = (t_mailboxes.get(sender) or {}).get("sender_acl") if sender in t_mailboxes else frozenset()
+        if acl is None:
+            self.add("edit_mailbox_sender_acl", obj, {"mailbox": sender, "add_sender_acl": alias,
+                                                       "apply": "union_preserve_existing"},
+                     [alias_id, mailbox_ids.get(sender)], status="needs_verification",
+                     reason="target_sender_acl_unknown")
+        elif self._covers(acl, alias):
+            self.add("edit_mailbox_sender_acl", obj, status="exists_skip", reason="already_permitted_on_target")
+        else:
+            self.add("edit_mailbox_sender_acl", obj, {"mailbox": sender, "add_sender_acl": alias,
+                                                       "apply": "union_preserve_existing"},
+                     [alias_id, mailbox_ids.get(sender)])
+
+    def _sender_acl_drift(self, sel_users, t_mailboxes, sel_aliases):
+        """Target send-as entries the source does not explain. Kept unless the operator inputs approve
+        their removal (sender_acl_remove); never removed on the planner's own initiative."""
+        expected = {}
+        for source, _, senders in sel_aliases:
+            for sender in senders or []:
+                expected.setdefault(sender, set()).add(source)
+        approved = {(r["mailbox"], r["entry"]) for r in self.inputs.get("sender_acl_remove", [])}
+        for user in sorted(sel_users):
+            acl = (t_mailboxes.get(user) or {}).get("sender_acl") if user in t_mailboxes else None
+            if user in t_mailboxes and acl is None:
+                self.sender_acl_review.append({"mailbox": user, "finding": "target_sender_acl_unknown"})
+                continue
+            for entry in sorted((acl or frozenset()) - expected.get(user, set())):
+                if (user, entry) in approved:
+                    self.add("remove_mailbox_sender_acl", f"{user}|{entry}",
+                             {"mailbox": user, "remove_sender_acl": entry, "apply": "read_remove_write"},
+                             status="proposed", reason="operator_approved_removal")
+                    decision = "remove_approved"
+                else:
+                    decision = "preserve"
+                self.sender_acl_review.append({"mailbox": user, "entry": entry,
+                                               "finding": "target_only_permission", "decision": decision})
+        for user, entry in sorted(approved):
+            if user not in sel_users or entry not in ((t_mailboxes.get(user) or {}).get("sender_acl") or ()):
+                self.sender_acl_review.append({"mailbox": user, "entry": entry,
+                                               "finding": "approved_removal_not_present", "decision": "none"})
 
     def selected(self, address):
         if not self.domains_filter and not self.accounts_filter:
@@ -262,31 +325,27 @@ class Planner:
             if existing is not None:
                 want_sender = 1 if senders is None else 0
                 if existing.get("goto") != frozenset(dests):
-                    self.add("create_alias", source, status="conflict", reason="target_alias_differs")
+                    alias_id = self.add("create_alias", source, status="conflict", reason="target_alias_differs")
                 elif existing.get("sender_allowed") is None:
-                    self.add("create_alias", source, status="needs_verification",
-                             reason="target_alias_sender_setting_unknown")
+                    alias_id = self.add("create_alias", source, status="needs_verification",
+                                        reason="target_alias_sender_setting_unknown")
                 elif existing.get("sender_allowed") != want_sender:
-                    self.add("create_alias", source, status="conflict", reason="target_alias_sender_differs")
+                    alias_id = self.add("create_alias", source, status="conflict",
+                                        reason="target_alias_sender_differs")
                 else:
-                    self.add("create_alias", source, status="exists_skip", reason="already_target_alias")
-                continue
-            if source in users or source in t_mailboxes:
+                    alias_id = self.add("create_alias", source, status="exists_skip",
+                                        reason="already_target_alias")
+            elif source in users or source in t_mailboxes:
                 self.add("create_alias", source, status="needs_decision",
                          reason="alias_address_is_a_mailbox")
                 continue
-            params = {"address": source, "goto": ",".join(dests), "active": 1,
-                      "sender_allowed": 1 if senders is None else 0}
-            alias_id = self.add("create_alias", source, params, reqs)
+            else:
+                params = {"address": source, "goto": ",".join(dests), "active": 1,
+                          "sender_allowed": 1 if senders is None else 0}
+                alias_id = self.add("create_alias", source, params, reqs)
             for sender in senders or []:
-                if sender in users:
-                    self.add("edit_mailbox_sender_acl", f"{sender}|{source}",
-                             {"mailbox": sender, "add_sender_acl": source},
-                             [alias_id, mailbox_ids.get(sender)], status="needs_verification",
-                             reason="miab_permitted_senders_mapping_unverified")
-                else:
-                    self.add("edit_mailbox_sender_acl", f"{sender}|{source}", status="needs_decision",
-                             reason="permitted_sender_not_a_source_mailbox")
+                self._sender_acl(sender, source, alias_id, users, t_mailboxes, mailbox_ids)
+        self._sender_acl_drift(sel_users, t_mailboxes, sel_aliases)
 
         # Propagate: an action is blocked when anything it requires cannot proceed.
         by_id = {a["id"]: a for a in self.actions}
@@ -354,7 +413,8 @@ def validate_plan(plan):
 
 def build_plan(db, api_dir, domains=None, accounts=None, now=None, policy=None, inputs=None):
     src, tgt = source_facts(db), target_facts(api_dir)
-    actions = Planner(src, tgt, domains, accounts, policy, inputs).build()
+    planner = Planner(src, tgt, domains, accounts, policy, inputs)
+    actions = planner.build()
     checks = compare(src, tgt)
     blockers = [c["check"] for c in checks if c["status"] == "blocker"]
     unknown_target = [n for n, s in tgt["endpoint_status"].items() if s != "ok"]
@@ -373,6 +433,7 @@ def build_plan(db, api_dir, domains=None, accounts=None, now=None, policy=None, 
         "plan_blockers": blockers + [f"target_endpoint_{n}_not_ok" for n in unknown_target],
         "actions": actions,
         "action_counts": counts,
+        "sender_acl_review": planner.sender_acl_review,
         "notes": [
             "Dry run only: no apply step exists. Review every action.",
             "Passwords: mailcow API takes plaintext only; hash import is a separate unverified step.",
@@ -391,6 +452,8 @@ def summary(plan):
     return {"plan_schema": plan["plan_schema"], "kind": plan["kind"], "executable": False,
             "selection_sizes": {k: len(v) for k, v in plan["selection"].items()},
             "plan_blockers": plan["plan_blockers"], "action_counts": plan["action_counts"],
+            "sender_acl_review_counts": dict(sorted(Counter(
+                f"{r['finding']}:{r.get('decision', '-')}" for r in plan.get("sender_acl_review", [])).items())),
             "readiness": plan["readiness"]}
 
 

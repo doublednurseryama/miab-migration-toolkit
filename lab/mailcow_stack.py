@@ -1030,10 +1030,15 @@ def _apply_alias_actions(lab, plan):
             r = lab.post("/api/v1/add/alias-domain", {k: str(v) for k, v in prm.items()})
         elif a["op"] == "create_alias":
             r = lab.post("/api/v1/add/alias", {k: str(v) for k, v in prm.items()})
-        elif a["op"] == "edit_mailbox_sender_acl":
+        elif a["op"] in ("edit_mailbox_sender_acl", "remove_mailbox_sender_acl"):
             current = lab.api()._call("GET", f"/api/v1/get/mailbox/{urllib.parse.quote(prm['mailbox'])}")
-            acl = sorted(set(current.get("sender_acl") or []) | {prm["add_sender_acl"]})
-            r = lab.post("/api/v1/edit/mailbox", {"items": [prm["mailbox"]], "attr": {"sender_acl": acl}})
+            have = set(current.get("sender_acl") or [])
+            acl = sorted(have | {prm["add_sender_acl"]} if a["op"] == "edit_mailbox_sender_acl"
+                         else have - {prm["remove_sender_acl"]})
+            # Empty and ["default"] both clear the explicit list (functions.mailbox.inc.php @ 4721f2e);
+            # ["default"] is the documented reset value.
+            r = lab.post("/api/v1/edit/mailbox", {"items": [prm["mailbox"]],
+                                                  "attr": {"sender_acl": acl or ["default"]}})
         else:
             continue
         entries = r if isinstance(r, list) else [r]
@@ -1090,7 +1095,7 @@ CREATE TABLE auto_aliases (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT
     want = {("create_domain", DOMAIN): "exists_skip", ("create_domain", d2): "proposed",
             ("create_alias_domain", ad): "proposed", ("create_alias", f"sales@{DOMAIN}"): "proposed",
             ("create_alias", f"team@{DOMAIN}"): "proposed", ("create_alias", f"@{d2}"): "proposed",
-            ("edit_mailbox_sender_acl", f"{ann}|team@{DOMAIN}"): "needs_verification",
+            ("edit_mailbox_sender_acl", f"{ann}|team@{DOMAIN}"): "proposed",  # target ACL known and empty
             ("create_mailbox", ann): "exists_skip", ("create_mailbox", ben): "exists_skip"}
     lab.check("P10", "plan_statuses_as_expected", all(st.get(k) == v for k, v in want.items())
               # The lab target also holds earlier phases' mailboxes, which the source does not list.
@@ -1164,26 +1169,41 @@ CREATE TABLE auto_aliases (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT
     lab.check("P10", "sender_acl_read_back", acl == [f"team@{DOMAIN}"], entries=len(acl))
     again = planner.build_plan(db, capture("cap-after"), inputs=inputs)
     rest = {(a["op"], a["object"]): a["status"] for a in again["actions"]
-            if a["op"] in ("create_domain", "create_alias_domain", "create_alias")}
-    lab.check("P10", "replan_after_apply_is_all_exists_skip", rest and all(v == "exists_skip" for v in rest.values()),
+            if a["op"] in ("create_domain", "create_alias_domain", "create_alias", "edit_mailbox_sender_acl")}
+    lab.check("P10", "replan_after_apply_is_all_exists_skip", rest and all(v == "exists_skip" for v in rest.values())
+              and ("edit_mailbox_sender_acl", f"{ann}|team@{DOMAIN}") in rest,
               statuses=sorted(set(rest.values())))
-    # Run 48868849235: the re-plan emits no sender-ACL action for an alias that already exists (plan.py
-    # skips the permitted-sender loop), and the target capture has no sender ACLs, so ACL drift is not seen.
-    lab.check("P10", "replan_emits_no_sender_acl_action_for_existing_alias",
-              not any(a["op"] == "edit_mailbox_sender_acl" for a in again["actions"]))
+    lab.check("P10", "replan_sees_no_send_as_drift", not again["sender_acl_review"],
+              findings=len(again["sender_acl_review"]))
     # Seed an unrelated, valid entry (mailcow drops addresses that are not existing aliases or mailboxes;
-    # run 48869746661). A whole mailcow domain is accepted for an admin.
+    # run 48869746661). A whole mailcow domain is accepted for an admin. This write replaces ann's list.
     lab.post("/api/v1/edit/mailbox", {"items": [ann], "attr": {"sender_acl": [f"@{d2}"]}})
     seeded = lab.api()._call("GET", f"/api/v1/get/mailbox/{urllib.parse.quote(ann)}").get("sender_acl") or []
     lab.check("P10", "unrelated_sender_acl_seeded", seeded == [f"@{d2}"], entries=len(seeded))
-    applied = _apply_alias_actions(lab, {"actions": [a for a in plan["actions"]
-                                                     if a["op"] == "edit_mailbox_sender_acl"]})
-    applied2 = _apply_alias_actions(lab, {"actions": [a for a in plan["actions"]
-                                                      if a["op"] == "edit_mailbox_sender_acl"]})
+    drift = planner.build_plan(db, capture("cap-drift"), inputs=inputs)
+    st = {(a["op"], a["object"]): a["status"] for a in drift["actions"]}
+    review = {(r["mailbox"], r.get("entry"), r["finding"], r.get("decision")) for r in drift["sender_acl_review"]}
+    lab.check("P10", "drift_missing_permission_replanned", st.get(("edit_mailbox_sender_acl",
+                                                                   f"{ann}|team@{DOMAIN}")) == "proposed")
+    lab.check("P10", "drift_target_only_permission_preserved",
+              review == {(ann, f"@{d2}", "target_only_permission", "preserve")}
+              and not any(a["op"] == "remove_mailbox_sender_acl" for a in drift["actions"]), findings=len(review))
+    acts = {"actions": [a for a in drift["actions"] if a["op"] == "edit_mailbox_sender_acl"]}
+    applied, applied2 = _apply_alias_actions(lab, acts), _apply_alias_actions(lab, acts)
     acl = lab.api()._call("GET", f"/api/v1/get/mailbox/{urllib.parse.quote(ann)}").get("sender_acl") or []
     lab.check("P10", "sender_acl_apply_keeps_existing_entries_and_is_idempotent",
               all(applied.values()) and all(applied2.values())
               and sorted(acl) == sorted([f"@{d2}", f"team@{DOMAIN}"]), entries=len(acl))
+    approved = dict(inputs, sender_acl_remove=[{"mailbox": ann, "entry": f"@{d2}"}])
+    removal = planner.build_plan(db, capture("cap-remove"), inputs=approved)
+    rm = [a for a in removal["actions"] if a["op"] == "remove_mailbox_sender_acl"]
+    lab.check("P10", "approved_removal_planned", len(rm) == 1 and rm[0]["status"] == "proposed")
+    applied = _apply_alias_actions(lab, {"actions": rm})
+    acl = lab.api()._call("GET", f"/api/v1/get/mailbox/{urllib.parse.quote(ann)}").get("sender_acl") or []
+    lab.check("P10", "approved_removal_applied_rest_kept", all(applied.values()) and acl == [f"team@{DOMAIN}"],
+              entries=len(acl))
+    r, _, _ = submit(ann, f"team@{DOMAIN}", [ben], "after-removal")
+    lab.check("P10", "kept_permission_still_works_after_removal", r == "ok", result=r)
 
 
 def main(argv=None):
