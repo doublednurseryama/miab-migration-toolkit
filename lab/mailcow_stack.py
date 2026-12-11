@@ -730,7 +730,11 @@ def _p9(lab):
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(hostkey)], check=True)
     net = json.loads(lab.sh("docker", "network", "inspect", "mailcowdockerized_mailcow-network").stdout)[0]
     ipam = [c for c in net["IPAM"]["Config"] if ":" not in c.get("Subnet", "")][0]
-    gw, subnet = ipam["Gateway"], ipam["Subnet"]
+    subnet = ipam["Subnet"]
+    # mailcow's compose file sets only the subnet; Docker then uses the first host address as gateway
+    # (run 48863598987: no "Gateway" key in the IPAM config).
+    import ipaddress
+    gw = ipam.get("Gateway") or str(next(ipaddress.ip_network(subnet).hosts()))
     wrapper = Path("/usr/local/sbin/miab-lab-dsync-forced-command")
     shutil.copy(ROOT / "contrib" / "dsync_forced_command.py", wrapper)
     os.chmod(wrapper, 0o755)
