@@ -23,7 +23,9 @@ ENDPOINTS = {
 VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,39}$")
 ACTIVE_LABELS = {0: "inactive", 1: "active", 2: "login_disabled"}
 MAX_BYTES = 64 * 1024 * 1024
-OPTIONAL_FIELDS = {"aliases.sender_allowed"}  # absent in some API versions; compared when present
+# Absent in some API versions; compared when present. get/mailbox/all carries each mailbox's
+# explicit send-as list (sender_acl) at mailcow 2026-11b @ 4721f2e (mailbox_details).
+OPTIONAL_FIELDS = {"aliases.sender_allowed", "mailboxes.sender_acl"}
 
 
 def _int(value):
@@ -38,6 +40,13 @@ def _int(value):
 
 def _str(value):
     return value.strip().lower() if isinstance(value, str) and value.strip() else None
+
+
+def _acl(value):
+    """Explicit send-as entries, or None when the field is absent or malformed (unknown)."""
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        return None
+    return frozenset(v.strip().lower() for v in value if v.strip())
 
 
 def _load(directory, name):
@@ -84,7 +93,8 @@ def target_facts(directory):
             "active": _int(r.get("active"))}),
         "mailboxes": ("username", lambda r: {
             "quota": _int(r.get("quota")), "active": _int(r.get("active")),
-            "messages": _int(r.get("messages"))}),
+            "messages": _int(r.get("messages")),
+            "sender_acl": _acl(r.get("sender_acl"))}),
         "aliases": ("address", lambda r: {
             "is_catch_all": _int(r.get("is_catch_all")),
             "goto": frozenset(g.strip().lower() for g in str(r.get("goto") or "").split(",") if g.strip()),
@@ -145,6 +155,9 @@ def summarize(facts):
             1 for r in mailboxes.values() if r["quota"] == 0),
         "catchall_aliases": None if aliases is None else sum(
             1 for r in aliases.values() if r["is_catch_all"] == 1),
+        "sender_acl_entries": None if mailboxes is None or any(
+            r["sender_acl"] is None for r in mailboxes.values()) else sum(
+            len(r["sender_acl"]) for r in mailboxes.values()),
         "malformed_records": facts["malformed_records"],
         "missing_fields": facts["missing_fields"],
         "migration_ready": False,

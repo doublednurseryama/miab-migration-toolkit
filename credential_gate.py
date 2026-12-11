@@ -33,7 +33,7 @@ from pathlib import Path
 import sys
 
 from plan import PlanRefused, write_private
-from policy import GATED_PROTOCOLS
+from policy import GATED_PROTOCOLS, WEBMAIL_FLAG
 from target_inventory import _load, _records
 
 
@@ -52,12 +52,18 @@ def gated_accounts(plan):
     out = {}
     for action in plan.get("actions", []):
         params = action.get("params") or {}
-        if action.get("op") == "create_mailbox" and params.get("protocol_gate"):
-            out[str(action.get("object", "")).lower()] = [p for p in GATED_PROTOCOLS if p in params]
+        locked_webmail = params.get("webmail_gate") == "enable_at_release" and params.get(WEBMAIL_FLAG) == 0
+        if action.get("op") == "create_mailbox" and (params.get("protocol_gate") or locked_webmail):
+            flags = [p for p in GATED_PROTOCOLS if p in params] if params.get("protocol_gate") else []
+            if locked_webmail:
+                flags.append(WEBMAIL_FLAG)
+            out[str(action.get("object", "")).lower()] = (flags, bool(params.get("protocol_gate")))
     return out
 
 
-def evaluate(plan, mailboxes, changed_after):
+def evaluate(plan, mailboxes, changed_after, release_webmail_only=False):
+    """Per-account gate states. Accounts gated only by a locked webmail (no forced change, e.g. service
+    accounts) stay `webmail_locked_until_cutover` unless the operator passes release_webmail_only."""
     gated = gated_accounts(plan)
     by_user = {}
     for m in mailboxes if isinstance(mailboxes, list) else []:
@@ -67,7 +73,7 @@ def evaluate(plan, mailboxes, changed_after):
     if threshold is None:
         raise ValueError("changed_after must be a valid time (the import or rollback time)")
     details, counts = [], {}
-    for address, protos in sorted(gated.items()):
+    for address, (protos, password_gated) in sorted(gated.items()):
         m = by_user.get(address)
         if m is None:
             state = "not_on_target"
@@ -80,6 +86,9 @@ def evaluate(plan, mailboxes, changed_after):
             values = [str(attrs.get(p, "")) for p in protos] + [str(attrs.get("force_pw_update", ""))]
             if any(v not in ("0", "1") for v in values):
                 state = "needs_review"  # strict: never read an unknown value as "off"
+            elif not password_gated:
+                state = ("released" if all(flags) else "needs_review" if forced
+                         else "release_candidate" if release_webmail_only else "webmail_locked_until_cutover")
             elif forced:
                 state = "needs_review" if any(flags) else "pending_change"
             elif not changed:
@@ -111,6 +120,9 @@ def main(argv=None):
                         help="Only count changes at/after this time: the hash import or rollback time "
                              "(mailcow server time, e.g. 2026-12-11T18:00:00)")
     parser.add_argument("--out", type=Path, help="Private 0600 file for per-account states and proposed actions")
+    parser.add_argument("--release-webmail-only", action="store_true",
+                        help="Also propose webmail release for accounts gated only by a locked webmail "
+                             "(service or other accounts without a forced change); use at cutover")
     args = parser.parse_args(argv)
     try:
         plan = json.loads(args.plan.read_text(encoding="utf-8"))
@@ -123,7 +135,7 @@ def main(argv=None):
         print("Gate status failed: mailbox capture unavailable or malformed.", file=sys.stderr)
         return 2
     try:
-        summary, details = evaluate(plan, mailboxes, args.changed_after)
+        summary, details = evaluate(plan, mailboxes, args.changed_after, args.release_webmail_only)
     except ValueError as exc:
         print(f"Gate status refused: {exc}.", file=sys.stderr)
         return 2

@@ -152,6 +152,16 @@ class AccessRestoreTests(unittest.TestCase):
             with self.assertRaises(RestoreError):
                 run(self.api, self.proposals, self.dir / "r")
 
+    def test_proposals_accept_webmail_release_only_from_known_flags(self):
+        gate = self.dir / "g.json"
+        ok = {"op": "edit_mailbox", "object": "a@one.invalid", "params": {"sogo_access": 1, "imap_access": 1}}
+        gate.write_text(json.dumps({"details": [{"proposed_action": ok}]}))
+        self.assertEqual(load_proposals(gate), [("a@one.invalid", ["sogo_access", "imap_access"])])
+        for params in ({"active": 1}, {"sogo_access": 1, "protocol_access": 1}):
+            gate.write_text(json.dumps({"details": [{"proposed_action": dict(ok, params=params)}]}))
+            with self.assertRaises(RestoreError):
+                load_proposals(gate)
+
     def test_end_to_end_from_gate_status_file(self):
         plan = {"actions": [{"op": "create_mailbox", "object": a, "params": dict(
             {p: 0 for p in GATED_PROTOCOLS}, protocol_gate="enable_after_confirmed_password_change")}

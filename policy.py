@@ -28,15 +28,22 @@ from pathlib import Path
 
 CLASSES = ("human", "service", "shared")
 GATED_PROTOCOLS = ("imap_access", "pop3_access", "smtp_access", "sieve_access", "dav_access", "eas_access")
+# SOGo webmail is not covered by the six flags (lab P5: after the forced change webmail opens before the
+# protocols are released). `webmail_during_staging` (per class or account) decides: "locked" (default,
+# owner decision 2026-12-11) creates the mailbox with sogo_access=0 and releases it with the protocols;
+# "open" leaves webmail to mailcow's own gate (SOGo refuses SSO until the forced change).
+WEBMAIL_FLAG = "sogo_access"
+WEBMAIL_MODES = ("locked", "open")
+RELEASE_FLAGS = GATED_PROTOCOLS + (WEBMAIL_FLAG,)
 DEFAULT_POLICY = {
     "default_class": "human",
     "classes": {
         "human": {"force_pw_update": True, "gate_protocols_until_changed": True,
-                  "credential": "preserve_if_verified_else_temporary"},
+                  "credential": "preserve_if_verified_else_temporary", "webmail_during_staging": "locked"},
         "service": {"force_pw_update": False, "gate_protocols_until_changed": False,
-                    "credential": "coordinated_rotation"},
+                    "credential": "coordinated_rotation", "webmail_during_staging": "locked"},
         "shared": {"force_pw_update": False, "gate_protocols_until_changed": False,
-                   "credential": "coordinated_rotation"},
+                   "credential": "coordinated_rotation", "webmail_during_staging": "locked"},
     },
     "accounts": {},
     "patterns": [],
@@ -75,6 +82,9 @@ def load_policy(path=None):
         policy["patterns"].append({"match": item["match"].lower(), "class": item["class"]})
     if policy["default_class"] not in CLASSES:
         raise PolicyError("invalid default class")
+    for settings in [*policy["classes"].values(), *policy["accounts"].values()]:
+        if settings.get("webmail_during_staging", "locked") not in WEBMAIL_MODES:
+            raise PolicyError("webmail_during_staging must be locked or open")
     return policy
 
 
@@ -100,9 +110,16 @@ def credential_plan(policy, address, scheme, verified_schemes, documented_scheme
     cls, settings, entry = account_policy(policy, address)
     params = {"account_class": cls,
               "force_pw_update": 1 if settings.get("force_pw_update") else 0}
+    webmail = entry.get("webmail_during_staging") or settings.get("webmail_during_staging") or "locked"
+    if webmail == "locked":
+        params.update({WEBMAIL_FLAG: 0, "webmail_gate": "enable_at_release"})
+    else:
+        params.update({WEBMAIL_FLAG: 1, "webmail_gate": "open_during_staging"})
     if cls == "shared" and (entry.get("mailcow_shared") or settings.get("mailcow_shared")):
         params.update({"credential": "mailcow_shared_no_login", "shared": 1, "force_pw_update": 0,
                        "password": "EMPTY_SHARED_MAILBOX_NO_LOGIN"})
+        params.pop(WEBMAIL_FLAG)
+        params.pop("webmail_gate")  # no login of its own; members open it from their own webmail
         if entry.get("members_ref"):
             params["members_ref"] = "PRIVATE_REFERENCE_RECORDED"
             return params, "needs_verification", "shared_mailbox_members_unverified"

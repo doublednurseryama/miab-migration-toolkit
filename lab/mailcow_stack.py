@@ -51,6 +51,10 @@ mail.lab.test (127.0.0.1 via /etc/hosts), then proves end to end:
       send-as rules (destinations may send as an alias without
       permitted_senders; with them only the listed mailbox may); sender_acl
       read-back; re-plan is all exists_skip; re-apply is idempotent
+  P11 (phase key "B") webmail staging lock: a mailbox created with the default
+      policy's flags (sogo_access=0) gets no webmail redirect after its
+      forced change; the SOGo SSO outcome is measured and recorded; gate-status
+      proposes sogo_access with the protocols; access-restore releases it
 
 Every password is random per run and never printed. The report (JSON) has
 results only. Needs root (Docker), git, Duplicity and GnuPG. Never point it
@@ -1030,10 +1034,15 @@ def _apply_alias_actions(lab, plan):
             r = lab.post("/api/v1/add/alias-domain", {k: str(v) for k, v in prm.items()})
         elif a["op"] == "create_alias":
             r = lab.post("/api/v1/add/alias", {k: str(v) for k, v in prm.items()})
-        elif a["op"] == "edit_mailbox_sender_acl":
+        elif a["op"] in ("edit_mailbox_sender_acl", "remove_mailbox_sender_acl"):
             current = lab.api()._call("GET", f"/api/v1/get/mailbox/{urllib.parse.quote(prm['mailbox'])}")
-            acl = sorted(set(current.get("sender_acl") or []) | {prm["add_sender_acl"]})
-            r = lab.post("/api/v1/edit/mailbox", {"items": [prm["mailbox"]], "attr": {"sender_acl": acl}})
+            have = set(current.get("sender_acl") or [])
+            acl = sorted(have | {prm["add_sender_acl"]} if a["op"] == "edit_mailbox_sender_acl"
+                         else have - {prm["remove_sender_acl"]})
+            # Empty and ["default"] both clear the explicit list (functions.mailbox.inc.php @ 4721f2e);
+            # ["default"] is the documented reset value.
+            r = lab.post("/api/v1/edit/mailbox", {"items": [prm["mailbox"]],
+                                                  "attr": {"sender_acl": acl or ["default"]}})
         else:
             continue
         entries = r if isinstance(r, list) else [r]
@@ -1090,7 +1099,7 @@ CREATE TABLE auto_aliases (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT
     want = {("create_domain", DOMAIN): "exists_skip", ("create_domain", d2): "proposed",
             ("create_alias_domain", ad): "proposed", ("create_alias", f"sales@{DOMAIN}"): "proposed",
             ("create_alias", f"team@{DOMAIN}"): "proposed", ("create_alias", f"@{d2}"): "proposed",
-            ("edit_mailbox_sender_acl", f"{ann}|team@{DOMAIN}"): "needs_verification",
+            ("edit_mailbox_sender_acl", f"{ann}|team@{DOMAIN}"): "proposed",  # target ACL known and empty
             ("create_mailbox", ann): "exists_skip", ("create_mailbox", ben): "exists_skip"}
     lab.check("P10", "plan_statuses_as_expected", all(st.get(k) == v for k, v in want.items())
               # The lab target also holds earlier phases' mailboxes, which the source does not list.
@@ -1164,33 +1173,115 @@ CREATE TABLE auto_aliases (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT
     lab.check("P10", "sender_acl_read_back", acl == [f"team@{DOMAIN}"], entries=len(acl))
     again = planner.build_plan(db, capture("cap-after"), inputs=inputs)
     rest = {(a["op"], a["object"]): a["status"] for a in again["actions"]
-            if a["op"] in ("create_domain", "create_alias_domain", "create_alias")}
-    lab.check("P10", "replan_after_apply_is_all_exists_skip", rest and all(v == "exists_skip" for v in rest.values()),
+            if a["op"] in ("create_domain", "create_alias_domain", "create_alias", "edit_mailbox_sender_acl")}
+    lab.check("P10", "replan_after_apply_is_all_exists_skip", rest and all(v == "exists_skip" for v in rest.values())
+              and ("edit_mailbox_sender_acl", f"{ann}|team@{DOMAIN}") in rest,
               statuses=sorted(set(rest.values())))
-    # Run 48868849235: the re-plan emits no sender-ACL action for an alias that already exists (plan.py
-    # skips the permitted-sender loop), and the target capture has no sender ACLs, so ACL drift is not seen.
-    lab.check("P10", "replan_emits_no_sender_acl_action_for_existing_alias",
-              not any(a["op"] == "edit_mailbox_sender_acl" for a in again["actions"]))
+    lab.check("P10", "replan_sees_no_send_as_drift", not again["sender_acl_review"],
+              findings=len(again["sender_acl_review"]))
     # Seed an unrelated, valid entry (mailcow drops addresses that are not existing aliases or mailboxes;
-    # run 48869746661). A whole mailcow domain is accepted for an admin.
+    # run 48869746661). A whole mailcow domain is accepted for an admin. This write replaces ann's list.
     lab.post("/api/v1/edit/mailbox", {"items": [ann], "attr": {"sender_acl": [f"@{d2}"]}})
     seeded = lab.api()._call("GET", f"/api/v1/get/mailbox/{urllib.parse.quote(ann)}").get("sender_acl") or []
     lab.check("P10", "unrelated_sender_acl_seeded", seeded == [f"@{d2}"], entries=len(seeded))
-    applied = _apply_alias_actions(lab, {"actions": [a for a in plan["actions"]
-                                                     if a["op"] == "edit_mailbox_sender_acl"]})
-    applied2 = _apply_alias_actions(lab, {"actions": [a for a in plan["actions"]
-                                                      if a["op"] == "edit_mailbox_sender_acl"]})
+    drift = planner.build_plan(db, capture("cap-drift"), inputs=inputs)
+    st = {(a["op"], a["object"]): a["status"] for a in drift["actions"]}
+    review = {(r["mailbox"], r.get("entry"), r["finding"], r.get("decision")) for r in drift["sender_acl_review"]}
+    lab.check("P10", "drift_missing_permission_replanned", st.get(("edit_mailbox_sender_acl",
+                                                                   f"{ann}|team@{DOMAIN}")) == "proposed")
+    lab.check("P10", "drift_target_only_permission_preserved",
+              review == {(ann, f"@{d2}", "target_only_permission", "preserve")}
+              and not any(a["op"] == "remove_mailbox_sender_acl" for a in drift["actions"]), findings=len(review))
+    acts = {"actions": [a for a in drift["actions"] if a["op"] == "edit_mailbox_sender_acl"]}
+    applied, applied2 = _apply_alias_actions(lab, acts), _apply_alias_actions(lab, acts)
     acl = lab.api()._call("GET", f"/api/v1/get/mailbox/{urllib.parse.quote(ann)}").get("sender_acl") or []
     lab.check("P10", "sender_acl_apply_keeps_existing_entries_and_is_idempotent",
               all(applied.values()) and all(applied2.values())
               and sorted(acl) == sorted([f"@{d2}", f"team@{DOMAIN}"]), entries=len(acl))
+    approved = dict(inputs, sender_acl_remove=[{"mailbox": ann, "entry": f"@{d2}"}])
+    removal = planner.build_plan(db, capture("cap-remove"), inputs=approved)
+    rm = [a for a in removal["actions"] if a["op"] == "remove_mailbox_sender_acl"]
+    lab.check("P10", "approved_removal_planned", len(rm) == 1 and rm[0]["status"] == "proposed")
+    applied = _apply_alias_actions(lab, {"actions": rm})
+    acl = lab.api()._call("GET", f"/api/v1/get/mailbox/{urllib.parse.quote(ann)}").get("sender_acl") or []
+    lab.check("P10", "approved_removal_applied_rest_kept", all(applied.values()) and acl == [f"team@{DOMAIN}"],
+              entries=len(acl))
+    r, _, _ = submit(ann, f"team@{DOMAIN}", [ben], "after-removal")
+    lab.check("P10", "kept_permission_still_works_after_removal", r == "ok", result=r)
+
+
+def _p11(lab):
+    """P11 webmail staging lock (policy webmail_during_staging, default "locked")."""
+    import policy
+    u = f"web@{DOMAIN}"
+    params, _, _ = policy.credential_plan(policy.load_policy(), u, "SHA512-CRYPT", {"SHA512-CRYPT"}, set())
+    lab.check("P11", "default_policy_locks_webmail", params.get("sogo_access") == 0
+              and params.get("webmail_gate") == "enable_at_release" and params.get("protocol_gate"))
+    flags = {k: str(v) for k, v in params.items() if k in ("force_pw_update",) + policy.RELEASE_FLAGS}
+    # Run 48875092431: eight 512 MiB mailboxes had used the lab domain's whole 4096 MiB quota.
+    r = lab.post("/api/v1/edit/domain", {"items": [DOMAIN], "attr": {"quota": "16384", "maxquota": "1024",
+                                                                     "mailboxes": "40", "aliases": "40"}})
+    lab.check("P11", "lab_domain_limits_raised", isinstance(r, list) and r and r[0].get("type") == "success",
+              msg=str((r[0] if isinstance(r, list) and r else r).get("msg"))[:200] if r else None)
+    r = lab.post("/api/v1/add/mailbox", dict({"local_part": "web", "domain": DOMAIN, "name": "Lab web", "quota": "512",
+                                              "password": lab.pw["temp"], "password2": lab.pw["temp"],
+                                              "active": "1"}, **flags))
+    if not lab.check("P11", "add_mailbox_with_policy_flags", isinstance(r, list) and r and r[0].get("type") == "success",
+                     msg=str(r)[:300]):
+        return
+    state, _ = lab.api().mailbox(u)
+    lab.check("P11", "flags_read_back", all(state[k] == v for k, v in flags.items()))
+    before_change = hash_import.ComposeTarget(lab.mc).sql("SELECT NOW();\n")[0]
+    page, token, login = lab.web()
+    login(u, lab.pw["temp"])
+    _, html = page("/user")
+    attr = json.dumps({"user_old_pass": lab.pw["temp"], "user_new_pass": lab.pw["later_o"],
+                       "user_new_pass2": lab.pw["later_o"]})
+    try:
+        _, out = page("/api/v1/edit/self", {"attr": attr, "csrf_token": token(html)})
+        changed = '"success"' in out
+    except urllib.error.HTTPError:
+        changed = False
+    lab.check("P11", "forced_change_done", changed)
+    page2, _, login2 = lab.web()
+    landed = login2(u, lab.pw["later_o"])
+    lab.check("P11", "locked_no_webmail_redirect_after_change", not landed.startswith("/SOGo/"),
+              path=landed.split("/", 4)[:4])
+    # Source-read @ 4721f2e: sogo_access only steers the post-login redirect (triggers.user.inc.php L86);
+    # sogo-auth.php ?login= checks pending_pw_update and tenancy, not sogo_access. Measured, not assumed.
+    sso, detail = lab.sogo_web(page2, u)
+    # Runs 48876146711 and 48876151924 observed "ok": the lock is redirect-only. Asserted as a known
+    # limitation so a mailcow change in either direction is noticed.
+    lab.check("P11", "known_limitation_sso_url_still_opens_webmail_when_locked", sso == "ok", result=sso,
+              detail=detail)
+    tmp = Path(tempfile.mkdtemp(prefix="lab-web-"))
+    cap = tmp / "cap"
+    capture_target.capture(f"https://{HOST}", lab.api_key, cap,
+                           opener=lambda req, timeout: urllib.request.urlopen(req, timeout=timeout,
+                                                                              context=lab.tls()))
+    plan = {"actions": [{"op": "create_mailbox", "object": u, "params": params}]}
+    summary, details = credential_gate.evaluate(plan, json.loads((cap / "mailbox_all.json").read_text()),
+                                                changed_after=before_change)
+    prop = [d for d in details if "proposed_action" in d]
+    lab.check("P11", "gate_status_releases_webmail_with_protocols", summary["state_counts"] == {"release_candidate": 1}
+              and prop and prop[0]["proposed_action"]["params"].get("sogo_access") == 1)
+    result = access_restore.run(lab.api(), [(d["object"], list(d["proposed_action"]["params"])) for d in prop],
+                                tmp / "receipts", execute=True)
+    lab.check("P11", "access_restore_releases_webmail_verified", result["result_counts"] == {"enabled_verified": 1})
+    lab.flush_auth_cache()
+    page3, _, login3 = lab.web()
+    landed = login3(u, lab.pw["later_o"])
+    lab.check("P11", "after_release_webmail_redirect", landed.startswith(f"/SOGo/so/{u}"),
+              path=landed.split("/", 4)[:4])
+    lab.expect("P11", "after_release_imap", lab.imap, u, lab.pw["later_o"], "ok")
+    shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--workdir", required=True, type=Path)
     parser.add_argument("--report", required=True, type=Path)
-    parser.add_argument("--phases", default="123456789A")
+    parser.add_argument("--phases", default="123456789AB")
     args = parser.parse_args(argv)
     if os.geteuid() != 0:
         print("Run as root on a disposable runner or VM.", file=sys.stderr)
@@ -1199,7 +1290,7 @@ def main(argv=None):
     lab = Lab(args.workdir, report)
     steps = {"1": lab.up, "2": lab.provision, "3": lab.preserve_hashes, "4": lab.login_matrix,
              "5": lab.forced_change, "6": lab.release, "7": lab.backup_import,
-             "8": lambda: _p8(lab), "9": lambda: _p9(lab), "A": lambda: _p10(lab)}
+             "8": lambda: _p8(lab), "9": lambda: _p9(lab), "A": lambda: _p10(lab), "B": lambda: _p11(lab)}
     try:
         for p in args.phases:
             if steps[p]() is False and p == "1":

@@ -52,6 +52,39 @@ class CredentialGateTests(unittest.TestCase):
         for sentinel in synthetic.SENTINELS:
             self.assertNotIn(sentinel, text)
 
+    def test_locked_webmail_is_released_with_the_protocols(self):
+        plan = {"actions": [{"op": "create_mailbox", "object": "bravo@one.invalid", "params": dict(
+            {p: 0 for p in GATED_PROTOCOLS}, sogo_access=0, webmail_gate="enable_at_release",
+            protocol_gate="enable_after_confirmed_password_change")}]}
+        cap = [mbox("bravo@one.invalid", force_pw_update="0", passwd_update="2026-12-12 09:00:00",
+                    sogo_access="0", **ALL0)]
+        _, details = credential_gate.evaluate(plan, cap, changed_after="2026-12-12T00:00:00")
+        self.assertEqual(details[0]["proposed_action"]["params"], dict({p: 1 for p in GATED_PROTOCOLS}, sogo_access=1))
+        cap[0]["attributes"].update(ALL1, sogo_access="1")
+        _, details = credential_gate.evaluate(plan, cap, changed_after="2026-12-12T00:00:00")
+        self.assertEqual(details[0]["state"], "released")
+        # Open mode: sogo_access is not part of the release.
+        plan["actions"][0]["params"].update(sogo_access=1, webmail_gate="open_during_staging")
+        cap[0]["attributes"].update(ALL0)
+        _, details = credential_gate.evaluate(plan, cap, changed_after="2026-12-12T00:00:00")
+        self.assertNotIn("sogo_access", details[0]["proposed_action"]["params"])
+
+    def test_webmail_only_lock_waits_for_explicit_cutover_release(self):
+        plan = {"actions": [{"op": "create_mailbox", "object": "svc@one.invalid", "params": {
+            "account_class": "service", "sogo_access": 0, "webmail_gate": "enable_at_release"}}]}
+        cap = [mbox("svc@one.invalid", force_pw_update="0", passwd_update="1765000000", sogo_access="0", **ALL1)]
+        summary, details = credential_gate.evaluate(plan, cap, changed_after="2026-12-12T00:00:00")
+        self.assertEqual((summary["state_counts"], "proposed_action" in details[0]),
+                         ({"webmail_locked_until_cutover": 1}, False))
+        _, details = credential_gate.evaluate(plan, cap, "2026-12-12T00:00:00", release_webmail_only=True)
+        self.assertEqual(details[0]["proposed_action"]["params"], {"sogo_access": 1})
+        cap[0]["attributes"]["sogo_access"] = "1"
+        _, details = credential_gate.evaluate(plan, cap, "2026-12-12T00:00:00")
+        self.assertEqual(details[0]["state"], "released")
+        cap[0]["attributes"].update(sogo_access="0", force_pw_update="1")
+        _, details = credential_gate.evaluate(plan, cap, "2026-12-12T00:00:00", release_webmail_only=True)
+        self.assertEqual(details[0]["state"], "needs_review")
+
     def test_unknown_values_need_review(self):
         odd = [mbox("bravo@one.invalid", force_pw_update="0", passwd_update="2026-12-12 09:00:00",
                     **dict(ALL0, eas_access="true"))]

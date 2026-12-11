@@ -12,8 +12,10 @@ Status: design plus tooling: `duplicity_chain.py` (chain checks from file names 
 
 | Profile | Initial copy | Catch-up and final | When |
 |---|---|---|---|
-| `ssh-dsync` (default) | live source over SSH | live source over SSH | normal case |
-| `hybrid` | restored backup (staging) | live source over SSH | large mailboxes or a slow or limited link: preseed offline, small final delta |
+| `ssh-dsync-push` (default) | source pushes over SSH into `dovecot-mailcow` | same | normal case; no change to mailcow (lab P9) |
+| `ssh-dsync` | target pulls over SSH from inside `dovecot-mailcow` | same | needs an SSH client added to the mailcow Dovecot image |
+| `hybrid-push` | restored backup (staging) | source pushes over SSH | large mailboxes or a slow or limited link: preseed offline, small final delta |
+| `hybrid` | restored backup (staging) | target pulls over SSH | as `hybrid-push`, with pull |
 | `backup-restore` | restored backup | a later restore point, the last taken after the source freeze | no SSH path to the source is allowed |
 | `staged-maildir` | consistent Maildir copy | same | fallback |
 

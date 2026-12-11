@@ -56,7 +56,20 @@ The six `*_access` flags do not gate SOGo webmail. mailcow sends a UI login to S
 - before the forced change, webmail is blocked (`pending_pw_update`);
 - after the change, **webmail works immediately**, while IMAP, POP3, SMTP, Sieve, DAV and EAS stay gated until `access-restore`.
 
-The user has already replaced the preserved password at that point, so this is not a credential exposure. If webmail should also wait for the release, `sogo_access` must be gated as well (owner decision; not implemented). SOGo's own login form is not available (403): every web login goes through the mailcow UI.
+The user has already replaced the preserved password at that point, so this is not a credential exposure. SOGo's own login form is not available (403): every web login goes through the mailcow UI.
+
+### Webmail staging lock (`webmail_during_staging`, selectable)
+
+The owner decided on 2026-12-11 that webmail is **locked during migration by default**. The policy setting `webmail_during_staging` (per class, overridable per account) takes these values:
+
+- **`locked`** (default for every class): the mailbox is created with `sogo_access=0` and `webmail_gate: enable_at_release`. `gate-status` proposes `sogo_access: 1` together with the protocol flags once the change is confirmed. `access-restore` releases it with the same exact read-back. Accounts locked only for webmail (no forced change, such as service accounts) stay `webmail_locked_until_cutover` until the operator runs `gate-status --release-webmail-only` at cutover. `hash-import` treats `sogo_access` as part of the gate state for compare-and-swap and rollback.
+- **`open`**: `sogo_access=1`. Webmail then follows mailcow's own gate (no SSO before the forced change, available right after it).
+
+Shared no-login mailboxes carry no webmail flag.
+
+**Strength of the lock: redirect-only (lab-verified, runs 48876146711 and 48876151924).** With `sogo_access=0`, a UI login after the forced change lands on `/user`, not in webmail. But opening `/sogo-auth.php?login=<own address>` from that signed-in session **still opens SOGo webmail**. The source agrees (@ 4721f2e): `sogo_access` steers only the post-login redirect (triggers.user.inc.php L86), the SSO endpoint checks `pending_pw_update` and tenancy but not `sogo_access`, and SOGo's user source does not filter on it. P11 asserts this as a known limitation, so a mailcow change in either direction is noticed.
+
+So "locked" keeps webmail out of the normal path but does not stop a user who opens the SSO URL directly. The user has already replaced the preserved password at that point, so this is not a credential exposure. A strict lock needs a mailcow-side change (owner decision), for example a site-specific nginx rule for `/sogo-auth.php` or an upstream fix so the SSO endpoint checks `sogo_access`. Neither is implemented.
 
 ### Selectable credential methods
 
