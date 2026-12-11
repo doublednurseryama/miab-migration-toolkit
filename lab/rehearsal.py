@@ -500,9 +500,10 @@ def run(lab, fetch_fields, host, base_domain):
     primary = primary.split(" src ")[1].split()[0]
     args = ["inbound-smtp-test", "--host", host, "--recipient", h2, "--recipient", f"team@{RDOM}",
             "--expect-reject", f"nobody@{RDOM}", "--relay-probe", "probe@elsewhere.invalid",
-            # A sender the target serves (Postfix exempts it from reject_unknown_sender_domain), as an
-            # outside MTA's resolvable domain would be; .invalid would get 450 at every RCPT (run 48891755720).
-            "--mail-from", f"ann@{base_domain}"]
+            # An outside MTA's domain with DNS (lab records below): .invalid gets 450 at every RCPT
+            # (reject_unknown_sender_domain, run 48891755720); a domain mailcow serves is refused unauthenticated
+            # (554 5.7.1, run 48894038117).
+            "--mail-from", "probe@probe-sender.test", "--helo", "probe-sender.test"]
 
     def observed(since):
         logs = lab.sh("docker", "compose", "logs", "--no-color", "--since", str(int(since) - 5), "postfix-mailcow",
@@ -550,6 +551,16 @@ def run(lab, fetch_fields, host, base_domain):
         return False
 
     dnsbl.write_text("# Lab: postscreen DNSBL disabled for the synthetic external client.\n")
+    # Lab only: DNS for the synthetic outside MTA (A, MX, PTR) in mailcow's editable unbound.conf; restored after.
+    unbound = lab.mc / "data" / "conf" / "unbound" / "unbound.conf"
+    unbound_saved = unbound.read_text()
+    unbound.write_text(unbound_saved.rstrip("\n") + "\n\nserver:\n"
+                       '  local-zone: "probe-sender.test." static\n'
+                       f'  local-data: "probe-sender.test. A {ext}"\n'
+                       '  local-data: "probe-sender.test. MX 10 probe-sender.test."\n'
+                       '  local-zone: "100.51.198.in-addr.arpa." static\n'
+                       f'  local-data: "{".".join(reversed(ext.split(".")))}.in-addr.arpa. PTR probe-sender.test."\n')
+    lab.sh("docker", "compose", "restart", "unbound-mailcow")
     check("lab_postfix_restarted_without_dnsbl", restart_postfix())
     Path(f"/etc/netns/{ns}").mkdir(parents=True, exist_ok=True)
     Path(f"/etc/netns/{ns}/hosts").write_text(f"127.0.0.1 localhost\n{primary} {host}\n")
@@ -565,13 +576,15 @@ def run(lab, fetch_fields, host, base_domain):
         subprocess.run(["ip", "netns", "del", ns], capture_output=True)
         subprocess.run(["ip", "link", "del", "rhext0"], capture_output=True)
         shutil.rmtree(f"/etc/netns/{ns}", ignore_errors=True)
+        unbound.write_text(unbound_saved)
+        lab.sh("docker", "compose", "restart", "unbound-mailcow", check=False)
         if dnsbl_saved is None:
             dnsbl.unlink(missing_ok=True)
         else:
             dnsbl.write_text(dnsbl_saved)
         restored = restart_postfix()
-    check("lab_postfix_dnsbl_config_restored", restored and (dnsbl.read_text() if dnsbl.exists() else None)
-          not in ("# Lab: postscreen DNSBL disabled for the synthetic external client.\n",))
+    check("lab_postfix_dnsbl_and_unbound_config_restored", restored and unbound.read_text() == unbound_saved
+          and (dnsbl.read_text() if dnsbl.exists() else None) == dnsbl_saved)
     res = result("external.json")
     sm = res.get("summary", {})
     check("inbound_client_address_is_external", clients == [ext], clients=clients)
@@ -580,7 +593,7 @@ def run(lab, fetch_fields, host, base_domain):
           unknown_rejected=sm.get("unknown_rejected"), relay_refused=sm.get("relay_refused"),
           deferred=sm.get("deferred"), stderr=lab.redact(r.stderr)[-300:])
     codes = {d["kind"]: d.get("code") for d in res.get("details", [])}
-    replies = {d["kind"]: d.get("reply") for d in res.get("details", [])}
+    replies = [(d["kind"], d.get("code"), d.get("reply")) for d in res.get("details", [])]
     check("inbound_unknown_user_5xx_and_relay_refused", isinstance(codes.get("expect_reject"), int)
           and 500 <= codes["expect_reject"] < 600 and isinstance(codes.get("relay_probe"), int)
           and not 200 <= codes["relay_probe"] < 300, codes=codes, replies=replies)
