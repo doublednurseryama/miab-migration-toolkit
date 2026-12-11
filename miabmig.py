@@ -1,7 +1,7 @@
 """MIAB -> mailcow migration toolkit: single entry point (read-only, offline).
 
 Subcommands forward to the individual tools:
-  inventory, target, storage, compat, plan, sync-plan, verify, diff
+  inventory, target, storage, compat, plan, sync-plan, verify, diff, nextcloud
 plus:
   run    run every applicable read-only step into a new private run directory
   guide  ask for the inputs interactively, confirm, then do `run`
@@ -23,6 +23,7 @@ import sys
 import compat
 import diff_runs
 import inventory
+import nextcloud_inventory
 import plan
 import storage_inventory
 import sync_plan
@@ -34,7 +35,7 @@ TOOLKIT_VERSION = "0.1.0.dev0"
 FORWARD = {
     "inventory": inventory.main, "target": target_inventory.main, "storage": storage_inventory.main,
     "compat": compat.main, "plan": plan.main, "sync-plan": sync_plan.main, "verify": verify_sync.main,
-    "diff": diff_runs.main,
+    "diff": diff_runs.main, "nextcloud": nextcloud_inventory.main,
 }
 
 
@@ -55,7 +56,7 @@ def make_run_dir(run_root, now=None):
 
 
 def run_all(db, api_dir, run_root, mailboxes_root=None, sieve_root=None, domains=None,
-            accounts=None, now=None):
+            accounts=None, now=None, nextcloud_db=None):
     """Run every applicable read-only step. Returns (run_dir, manifest)."""
     run = make_run_dir(run_root, now)
     steps, outputs = [], {}
@@ -88,6 +89,9 @@ def run_all(db, api_dir, run_root, mailboxes_root=None, sieve_root=None, domains
                        lambda: sync_plan.build_sync_plan(db, api_dir, mailboxes_root, domains, accounts, now))
     else:
         steps.append({"step": "sync_plan", "result": "skipped", "reason": "no mailboxes root"})
+    if nextcloud_db is not None:
+        step("nextcloud_inventory", "nextcloud_inventory.json",
+             lambda: nextcloud_inventory.nextcloud_inventory(nextcloud_db, db))
     manifest = {
         "manifest_schema": 1,
         "toolkit_version": TOOLKIT_VERSION,
@@ -96,6 +100,7 @@ def run_all(db, api_dir, run_root, mailboxes_root=None, sieve_root=None, domains
         "inputs": {"source_db": _sha256(db),
                    "mailboxes_root_given": mailboxes_root is not None,
                    "sieve_root_given": sieve_root is not None,
+                   "nextcloud_db": _sha256(nextcloud_db) if nextcloud_db is not None and Path(nextcloud_db).is_file() else None,
                    "target_snapshot": (provisioning or {}).get("snapshots")},
         "selection": {"domains": len(domains or []), "accounts": len(accounts or [])},
         "steps": steps,
@@ -148,12 +153,12 @@ def guide(input_fn=input):
     return _run_and_report(db, api, root, mail, sieve)
 
 
-def _run_and_report(db, api, root, mail=None, sieve=None, domains=None, accounts=None):
+def _run_and_report(db, api, root, mail=None, sieve=None, domains=None, accounts=None, nextcloud=None):
     if not Path(db).is_file() or not Path(api).is_dir():
         print("Run failed: unavailable input.", file=sys.stderr)
         return 2
     try:
-        run, manifest = run_all(db, api, root, mail, sieve, domains, accounts)
+        run, manifest = run_all(db, api, root, mail, sieve, domains, accounts, nextcloud_db=nextcloud)
     except PlanRefused as exc:
         print(f"Run refused: {exc}.", file=sys.stderr)
         return 3
@@ -185,6 +190,7 @@ def main(argv=None):
     r.add_argument("--sieve-root", type=Path)
     r.add_argument("--domain", action="append")
     r.add_argument("--account", action="append")
+    r.add_argument("--nextcloud-db", type=Path, help="Optional Nextcloud owncloud.db snapshot")
     sub.add_parser("guide", help="interactive guided run")
     sub.add_parser("version", help="print toolkit version")
     args = parser.parse_args(argv)
@@ -201,7 +207,7 @@ def main(argv=None):
         print("Run failed: snapshot directory unavailable.", file=sys.stderr)
         return 2
     return _run_and_report(args.db, args.api_dir, args.run_root, args.mailboxes_root,
-                           args.sieve_root, args.domain, args.account)
+                           args.sieve_root, args.domain, args.account, args.nextcloud_db)
 
 
 if __name__ == "__main__":
