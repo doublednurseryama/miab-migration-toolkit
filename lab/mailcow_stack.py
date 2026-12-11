@@ -332,9 +332,9 @@ class Lab:
 
         class UserChangesFirst(hash_import.ComposeTarget):
             """Simulates a password change between preflight and write: the real CAS must not overwrite it."""
-            def swap(inner, address, value, fingerprint, expect):
+            def swap(inner, address, *args, **kwargs):
                 inner.sql(f"UPDATE mailbox SET password='{{BLF-CRYPT}}changed-by-user' WHERE username='{address}';\n")
-                return super().swap(address, value, fingerprint, expect)
+                return super().swap(address, *args, **kwargs)
         single = self.private_json(work / "plan-import.json", {"actions": [action("import", {"force_pw_update": 0})]})
         r = run(single, execute=True, target=UserChangesFirst(self.mc))
         rows = hash_import.ComposeTarget(self.mc).sql(
