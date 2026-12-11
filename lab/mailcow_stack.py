@@ -171,11 +171,30 @@ class Lab:
                     version = self.api()._call("GET", "/api/v1/get/status/version")
                     if isinstance(version, dict) and version.get("version"):
                         self.report["mailcow_version"] = str(version["version"])[:40]
-                        return self.check("P1", "stack_up_api_reachable", True)
+                        self.check("P1", "stack_up_api_reachable", True)
+                        return self.wait_mail_services(deadline)
             except Exception:  # noqa: BLE001 - still starting
                 pass
             time.sleep(10)
         return self.check("P1", "stack_up_api_reachable", False)
+
+    def wait_mail_services(self, deadline):
+        """Run 48844887560: the first SMTP connection closed early although later ones worked."""
+        import socket
+        ready = {}
+        for name, port, greeting in (("imap", 143, b"* OK"), ("smtp", 587, b"220")):
+            while time.time() < deadline + 300:
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=10) as c:
+                        if c.recv(64).startswith(greeting):
+                            ready[name] = True
+                            break
+                except OSError:
+                    pass
+                time.sleep(5)
+            ready.setdefault(name, False)
+        time.sleep(20)  # postscreen/submission settle
+        return self.check("P1", "mail_services_greeting", all(ready.values()), **ready)
 
     # ---- P2 ------------------------------------------------------------
     def provision(self):
@@ -264,26 +283,31 @@ class Lab:
         except (smtplib.SMTPException, OSError) as e:
             return "error", f"{type(e).__name__}: {e}"[:200]
 
-    def dav(self, user, password, path=None):
-        url = f"https://{HOST}{path or f'/SOGo/dav/{user}/'}"
-        req = urllib.request.Request(url, method="PROPFIND", headers={"Depth": "0"},
-                                     data=b'<?xml version="1.0"?><propfind xmlns="DAV:"><prop><displayname/></prop></propfind>')
-        req.add_header("Content-Type", "application/xml")
+    DAV_PATHS = ("/SOGo/dav/{u}/Calendar/personal/", "/SOGo/dav/{u}/Contacts/personal/", "/SOGo/dav/{u}/")
+
+    def dav(self, user, password):
+        """ok if any standard collection answers 207/200; refused only if every path answers 401."""
         token = __import__("base64").b64encode(f"{user}:{password}".encode()).decode()
-        req.add_header("Authorization", f"Basic {token}")
-        try:
-            with urllib.request.urlopen(req, timeout=30, context=self.tls()) as r:
-                return ("ok" if r.status in (200, 207) else "error"), f"status={r.status}"
-        except urllib.error.HTTPError as e:
-            if e.code == 207:
-                return "ok", "status=207"
-            if e.code in (301, 302, 307, 308) and path is None and e.headers.get("Location"):
-                loc = urllib.parse.urlsplit(e.headers["Location"]).path
-                outcome, detail = self.dav(user, password, loc)
-                return outcome, f"redirect {e.code} -> {detail}"
-            return ("refused" if e.code == 401 else "error"), f"status={e.code}"
-        except OSError as e:
-            return "error", f"{type(e).__name__}: {e}"[:200]
+        statuses = []
+        for template in self.DAV_PATHS:
+            req = urllib.request.Request(f"https://{HOST}{template.format(u=user)}", method="PROPFIND",
+                                         headers={"Depth": "0", "Content-Type": "application/xml",
+                                                  "Authorization": f"Basic {token}"},
+                                         data=b'<?xml version="1.0"?><propfind xmlns="DAV:"><prop>'
+                                              b'<displayname/></prop></propfind>')
+            try:
+                with urllib.request.urlopen(req, timeout=30, context=self.tls()) as r:
+                    statuses.append(r.status)
+            except urllib.error.HTTPError as e:
+                statuses.append(e.code)
+            except OSError as e:
+                statuses.append(type(e).__name__)
+        detail = "statuses=" + ",".join(map(str, statuses))
+        if any(st in (200, 207) for st in statuses):
+            return "ok", detail
+        if all(st == 401 for st in statuses):
+            return "refused", detail
+        return "error", detail
 
     def expect(self, phase, name, probe, user, password, want):
         outcome, detail = probe(user, password)
@@ -413,9 +437,13 @@ class Lab:
         self.check("P7", "message_level_match", summary["verdict"] == "consistent_messages"
                    and summary["messages_compared"] == 5, verdict=summary["verdict"],
                    messages=summary["messages_compared"])
-        enc = self.dovecot("sh", "-c", f"head -c 6 \"$(find /var/vmail/{DOMAIN}/import -type f -path '*/cur/*' "
-                                       "| head -1)\"", check=False).stdout
-        self.check("P7", "stored_mail_is_mail_crypt_encrypted", enc.startswith("CRYPTED"))
+        files = self.dovecot("sh", "-c", f"find /var/vmail/{DOMAIN}/import -type f -path '*/cur/*' -o "
+                                         f"-type f -path '*/new/*'", check=False).stdout.split()
+        head = self.dovecot("sh", "-c", f"head -c 8 '{files[0]}' | od -An -c", check=False).stdout.strip() \
+            if files else ""
+        magic = "".join(head.split())[:7]
+        self.check("P7", "stored_mail_is_mail_crypt_encrypted", magic.startswith("CRYPTED"), files=len(files),
+                   first_bytes=magic)
         self.dovecot("rm", "-rf", "/tmp/lab-import", check=False)
         shutil.rmtree(tmp, ignore_errors=True)
 
