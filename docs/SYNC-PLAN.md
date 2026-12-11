@@ -15,9 +15,21 @@ Status: design plus an offline plan generator (`sync_plan.py`). Nothing in this 
 - The forced-command wrapper refuses an account that is not on its allowlist; no mail is copied.
 - Dovecot verifies a preserved `{SHA512-CRYPT}` hash in a passwd-file passdb (right password accepted, wrong refused). This says nothing yet about mailcow's MySQL passdb, SOGo or `force_pw_update`.
 
+## Lab evidence against mailcow (run 48866190809, 90/90; docs/MAILCOW-LAB.md P9)
+
+A synthetic MIAB-style source Dovecot 2.3 and mailcow 2026-11b, over real SSH (dedicated sshd, keys only, `forced-commands-only`, `restrict,from=` per key, strict host keys):
+
+- **Push** (`ssh-dsync-push`): `doveadm backup` from the source into a never-used mailcow mailbox matches message by message (UIDs, GUIDs, sizes, flags, Message-IDs). An incremental `doveadm sync -1` leaves the source unchanged and keeps mail that only exists on mailcow.
+- **Pull** (`ssh-dsync`): works and matches, but only after an SSH client is added to `dovecot-mailcow`. **The stock mailcow Dovecot image (Alpine) has no SSH client**, so pull needs an image change on the mailcow host; push needs none.
+- **Refusals:** an account not on the allowlist (nothing copied), an arbitrary or missing command, a key used from the wrong address, an unknown host key and an expired allowlist are all refused.
+- **Dovecot 2.3 appends `dsync-server`** to the remote command over SSH (`doveadm dsync-server -u <account> dsync-server`); the forced command accepts exactly that one trailing token.
+- **UIDs after the target receives mail:** a new source message in a folder where mailcow has already stored mail of its own gets a **new UID on the target** (the source UID is taken). It is still copied intact, matched by GUID and reported as `uid_changed`. New source mail in folders without target mail keeps its UID. So the claim "UIDs preserved" holds only while mailcow has not received mail in that folder. Plan the cutover accordingly: finish the last sync while the source still receives all mail where possible. Expect `uid_changed` only for messages that arrived on both sides around the MX switch; clients re-download only those.
+
 ## Native dsync over SSH (default transport)
 
-The target Dovecot pulls with `doveadm sync -1 -R -u {ACCOUNT} ssh … {SOURCE_SSH_USER}@{SOURCE_HOST} doveadm dsync-server -u {ACCOUNT}`. On mailcow, run it inside the Dovecot container (`docker compose exec -T dovecot-mailcow …`) with the key and `known_hosts` mounted read-only. SSH runs with `BatchMode`, `IdentitiesOnly` and strict host-key checking.
+**Push alternative (no mailcow change):** the source runs `doveadm backup -u {ACCOUNT}` / `doveadm sync -1 -u {ACCOUNT} ssh … {TARGET_SSH_USER}@{TARGET_HOST} doveadm dsync-server -u {ACCOUNT}`, and the mailcow host's key entry forces `dsync_forced_command.py --allowlist … --mailcow-dir /opt/mailcow-dockerized`. That wrapper runs only `docker compose exec -T dovecot-mailcow doveadm dsync-server -u <allowlisted account>`. Select it with `--transport ssh-dsync-push`.
+
+**Pull (below) requires an SSH client in `dovecot-mailcow`, which the stock image lacks.** The target Dovecot pulls with `doveadm sync -1 -R -u {ACCOUNT} ssh … {SOURCE_SSH_USER}@{SOURCE_HOST} doveadm dsync-server -u {ACCOUNT}`. On mailcow, run it inside the Dovecot container (`docker compose exec -T dovecot-mailcow …`) with the key and `known_hosts` mounted read-only. SSH runs with `BatchMode`, `IdentitiesOnly` and strict host-key checking.
 
 On the source (only after approval), a dedicated key is restricted in `authorized_keys`:
 

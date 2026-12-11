@@ -19,6 +19,8 @@ Run 48846462031 (commit 897a731): **37 of 37 checks passed**, with no failed, sk
 
 | P8 | Credential lifecycle (run 48857004856, 70/70): a UI change stores `{BLF-CRYPT}` (`MAILCOW_PASS_SCHEME`), while a preserved `{SHA512-CRYPT}` hash is unchanged after many logins. A pre-hashed API password (`edit/mailbox`) is stored verbatim and logs in. `hash-import --rollback` restores the source hash and gate; **without a cache flush the rolled-back password still logged in** (measured), after flush and `doveadm kick` it is refused on IMAP, POP3, SMTP and DAV and an open IMAP session ends; the source password is refused because the gate is back; `gate-status --changed-after <rollback>` reports `pending_change`; re-run idempotent. A rollback interrupted before its second write recorded `interrupted`, flushed the first write and left its marker; the next run flushed first, reported `previous_run_interrupted` and finished (`already_rolled_back` 1, `rolled_back_verified` 1). Receipts without secrets. |
 
+| P9 (task 4) | Native dsync over SSH (run 48866190809, 90/90): push full copy and incremental one-way sync with message-level match, source unchanged, target-only mail kept; UID kept for new source mail in a folder without target mail, and exactly one `uid_changed` where mailcow had already received mail; refusals over real SSH (unlisted account, arbitrary or missing command, wrong source address, unknown host key, expired allowlist); stock `dovecot-mailcow` has no SSH client; pull works after adding one to the lab container. |
+
 ## Failed runs (kept as evidence)
 
 | Run | Result | Cause and correction |
@@ -27,6 +29,9 @@ Run 48846462031 (commit 897a731): **37 of 37 checks passed**, with no failed, sk
 | 48843606242 | 25/29 | SMTP and DAV failed with no details, and denial checks could pass on a broken probe. P7 had a directory bug. Lab: probes report ok/refused/error with the server's answer. |
 | 48844378464 | P1 failed | The unbound health check failed (intermittent). Lab: `SKIP_UNBOUND_HEALTHCHECK=y`, with one retry recorded as a note. |
 | 48844887560 | 31/35 | The first SMTP connection closed before AUTH; DAV answered 403 to valid logins. Lab: wait for the mail service greetings. |
+| 48863598987 | 72/73 | P9 setup: Docker's IPAM config has no `Gateway` for mailcow's network (lab defect; gateway derived from the subnet). |
+| 48864422876 | 82/88 | Every sync refused by the forced command: Dovecot 2.3 appends `dsync-server` over SSH (toolkit defect; fixed in 4782e58). |
+| 48865291001 | 87/88 | Incremental check counted one `uid_changed` after mailcow had received its own mail (expected dsync behaviour; check made precise). |
 | 48856351186 | 16/17 | Stopped in P3: the lab's concurrency helper overrode `swap()` without the new `regate` argument (lab defect; fixed in 1936dcb). |
 | 48845801751 | 34/35 | DAV still answered 403 to valid logins (401 when gated): nginx's `sogo-auth.php` accepted the login, but SOGo did not know the domain. SOGo builds its per-domain user sources only at container start (`bootstrap-sogo.sh`), and `add/domain` restarts it only with `restart_sogo`. |
 
