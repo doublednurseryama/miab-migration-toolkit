@@ -1,6 +1,6 @@
 # Backup-only and hybrid migration from MIAB Duplicity backups — design
 
-Status: design plus offline tooling (`duplicity_chain.py` for chain checks from file names only, and the `backup-restore` and `hybrid` sync-plan profiles). Nothing here downloads, decrypts or restores a backup. Real backups, keys and production servers are out of scope until the owner approves each step.
+Status: design plus tooling: `duplicity_chain.py` (chain checks from file names only), `restore_stage.py` (`miabmig restore-stage`, a guarded test restore that only prints its plan unless `--execute` is given), and the `backup-restore` and `hybrid` sync-plan profiles. Tested only on synthetic backups (see Lab evidence). Real backups, keys and production servers are out of scope until the owner approves each step.
 
 ## What MIAB backups are (mail-in-a-box `management/backup.py`)
 
@@ -22,13 +22,24 @@ The lab (`tests/test_lab_dovecot.py`, Dovecot 2.3.21, synthetic) shows that the 
 ## Procedure (each step needs separate approval)
 
 1. **Chain check (offline).** Save a listing of the backup target's file names privately and run `miabmig backup-chain --listing <file>`. It needs an unbroken full and incremental chain, a manifest per set, contiguous volumes and signatures. It lists the candidate restore points. Names prove nothing about decryptability.
-2. **Key recovery test.** Confirm that the passphrase from `secret_key.txt` is available and correct by test-restoring a small, non-mail path into an isolated scratch area.
-3. **Test restore.** Restore the `mail/` subtree of the chosen point into restricted staging (root-owned, mode 0700, readable only by the importing Dovecot user, encrypted disk where possible). Staging stays **outside the mailcow volumes**; never restore over the target's encrypted storage.
+2. **Key recovery test.** Confirm that the passphrase from `secret_key.txt` is available and correct: `miabmig restore-stage --key-test --target-url … --key-file <private 0600 copy> --restore-point <point> --staging <new dir> --execute` restores only `mailinabox.version` and reports `key_test: pass`. Backend credentials are passed by name with `--pass-env`; the URL, key and paths are never printed.
+3. **Test restore.** `miabmig restore-stage --path mail/mailboxes …` (or `mail/users.sqlite`, `mail/sieve`). Restore the `mail/` subtree of the chosen point into restricted staging (root-owned, mode 0700, readable only by the importing Dovecot user, encrypted disk where possible). Staging stays **outside the mailcow volumes**; never restore over the target's encrypted storage.
 4. **Logical verification of the restore.** Export per-account message lists from the staging copy with a lab Dovecot and compare counts with the source's live export at a known time (`miabmig verify-messages`), allowing for mail delivered after the restore point.
 5. **Account metadata.** `users.sqlite` from the same restore point can feed `miabmig run` (the snapshot is consistent). Reconcile it with the current live database before provisioning: accounts and aliases may have changed since the restore point. Password hashes go only to the approved credential step (docs/CREDENTIALS.md), never to reports or Git.
 6. **Preseed** into planned, never-used target mailboxes (`backup -R` allowed only there; otherwise `sync -1 -R`), while MIAB keeps serving production.
 7. **Catch-up:** `hybrid` uses one-way dsync over SSH; `backup-restore` uses later restore points with one-way sync. Repeat until the delta is small; verify each round (G6, G7).
 8. **Cutover window** (below), the final one-way sync, verification, then wipe the staging copy.
+
+## Lab evidence (synthetic; `tests/test_lab_duplicity.py`)
+
+Backups made with MIAB's exact arguments (full and `incr`, `--volsize 250`, `--gpg-options '--cipher-algo=AES256'`, `PASSPHRASE` in the environment, `backup/` excluded) on a synthetic STORAGE_ROOT, with Duplicity 3.2.2 (Ubuntu 24.04's packaged Duplicity in CI once the prepared workflow change lands):
+
+- the names-only chain check reads the real chain correctly (1 full, 1 incremental, 2 restore points, all `.gpg`), and the key file is not inside the backup;
+- the key recovery test passes with the right key; with a wrong key Duplicity fails (GnuPG "Bad session key") and `restore-stage` leaves no staging behind;
+- point-in-time restores return exactly the mail of that point, with Maildir flag suffixes intact, and a restored `users.sqlite` gives the same inventory as the original;
+- pending (needs root + Dovecot 2.3; written, not yet run): restore → `doveadm backup -R` into never-used storage gives a message-for-message match with the source export at the backup point (UIDs unchanged); a later one-way sync after new mail and an expunge matches again.
+
+Not proven: real MIAB backups, remote backends (S3, B2, rsync), very large chains, mailcow import, the time a full restore takes.
 
 ## Cutover window and mail flow
 
