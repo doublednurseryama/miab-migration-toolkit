@@ -213,48 +213,73 @@ class Lab:
         self.check("P3", "hashes_written_cache_flushed", True)
 
     # ---- protocol probes ----------------------------------------------
+    # Probes return (outcome, detail): "ok", "refused" (the server rejected the credentials) or
+    # "error" (anything else). Denial checks require "refused", so a broken probe cannot pass them.
     def imap(self, user, password):
         try:
             c = imaplib.IMAP4("127.0.0.1", 143, timeout=20)
             c.starttls(ssl_context=self._loose())
-            c.login(user, password)
+            try:
+                c.login(user, password)
+            except imaplib.IMAP4.error as e:
+                return "refused", str(e)[:200]
             c.logout()
-            return True
-        except (imaplib.IMAP4.error, OSError):
-            return False
+            return "ok", ""
+        except (imaplib.IMAP4.error, OSError) as e:
+            return "error", f"{type(e).__name__}: {e}"[:200]
 
     def pop3(self, user, password):
         try:
             c = poplib.POP3("127.0.0.1", 110, timeout=20)
             c.stls(context=self._loose())
-            c.user(user)
-            c.pass_(password)
+            try:
+                c.user(user)
+                c.pass_(password)
+            except poplib.error_proto as e:
+                return "refused", str(e)[:200]
             c.quit()
-            return True
-        except (poplib.error_proto, OSError):
-            return False
+            return "ok", ""
+        except (poplib.error_proto, OSError) as e:
+            return "error", f"{type(e).__name__}: {e}"[:200]
 
     def smtp(self, user, password):
         try:
             with smtplib.SMTP("127.0.0.1", 587, timeout=20) as c:
                 c.starttls(context=self._loose())
-                c.login(user, password)
-            return True
-        except (smtplib.SMTPException, OSError):
-            return False
+                c.ehlo()
+                mechs = c.esmtp_features.get("auth", "")
+                try:
+                    c.login(user, password)
+                except smtplib.SMTPAuthenticationError as e:
+                    return "refused", f"{e.smtp_code} {e.smtp_error[:120]!r} mechs={mechs}"
+            return "ok", f"mechs={mechs}"
+        except (smtplib.SMTPException, OSError) as e:
+            return "error", f"{type(e).__name__}: {e}"[:200]
 
-    def dav(self, user, password):
-        req = urllib.request.Request(f"https://{HOST}/SOGo/dav/{user}/", method="PROPFIND",
-                                     headers={"Depth": "0"})
+    def dav(self, user, password, path=None):
+        url = f"https://{HOST}{path or f'/SOGo/dav/{user}/'}"
+        req = urllib.request.Request(url, method="PROPFIND", headers={"Depth": "0"},
+                                     data=b'<?xml version="1.0"?><propfind xmlns="DAV:"><prop><displayname/></prop></propfind>')
+        req.add_header("Content-Type", "application/xml")
         token = __import__("base64").b64encode(f"{user}:{password}".encode()).decode()
         req.add_header("Authorization", f"Basic {token}")
         try:
             with urllib.request.urlopen(req, timeout=30, context=self.tls()) as r:
-                return r.status in (200, 207)
+                return ("ok" if r.status in (200, 207) else "error"), f"status={r.status}"
         except urllib.error.HTTPError as e:
-            return e.code in (207,)
-        except OSError:
-            return False
+            if e.code == 207:
+                return "ok", "status=207"
+            if e.code in (301, 302, 307, 308) and path is None and e.headers.get("Location"):
+                loc = urllib.parse.urlsplit(e.headers["Location"]).path
+                outcome, detail = self.dav(user, password, loc)
+                return outcome, f"redirect {e.code} -> {detail}"
+            return ("refused" if e.code == 401 else "error"), f"status={e.code}"
+        except OSError as e:
+            return "error", f"{type(e).__name__}: {e}"[:200]
+
+    def expect(self, phase, name, probe, user, password, want):
+        outcome, detail = probe(user, password)
+        return self.check(phase, name, outcome == want, outcome=outcome, detail=self.redact(detail))
 
     @staticmethod
     def _loose():
@@ -266,14 +291,15 @@ class Lab:
     # ---- P4 ------------------------------------------------------------
     def login_matrix(self):
         o, g, s = f"open@{DOMAIN}", f"gated@{DOMAIN}", f"shared@{DOMAIN}"
-        self.check("P4", "preserved_hash_imap", self.imap(o, self.pw["open"]))
-        self.check("P4", "preserved_hash_smtp", self.smtp(o, self.pw["open"]))
-        self.check("P4", "preserved_hash_dav", self.dav(o, self.pw["open"]))
-        self.check("P4", "wrong_password_imap_refused", not self.imap(o, self.pw["wrong"]))
-        self.check("P4", "temporary_api_password_replaced", not self.imap(o, self.pw["temp"]))
+        self.expect("P4", "preserved_hash_imap", self.imap, o, self.pw["open"], "ok")
+        self.expect("P4", "preserved_hash_smtp", self.smtp, o, self.pw["open"], "ok")
+        self.expect("P4", "preserved_hash_pop3", self.pop3, o, self.pw["open"], "ok")
+        self.expect("P4", "preserved_hash_dav", self.dav, o, self.pw["open"], "ok")
+        self.expect("P4", "wrong_password_imap_refused", self.imap, o, self.pw["wrong"], "refused")
+        self.expect("P4", "temporary_api_password_replaced", self.imap, o, self.pw["temp"], "refused")
         for proto, fn in (("imap", self.imap), ("pop3", self.pop3), ("smtp", self.smtp), ("dav", self.dav)):
-            self.check("P4", f"gated_{proto}_denied", not fn(g, self.pw["gated"]))
-        self.check("P4", "shared_mailbox_has_no_login", not self.imap(s, self.pw["temp"]) and not self.imap(s, ""))
+            self.expect("P4", f"gated_{proto}_denied", fn, g, self.pw["gated"], "refused")
+        self.expect("P4", "shared_mailbox_has_no_login", self.imap, s, self.pw["temp"], "refused")
 
     # ---- P5 ------------------------------------------------------------
     def forced_change(self):
@@ -329,16 +355,18 @@ class Lab:
         self.check("P6", "access_restore_verified", result["result_counts"] == {"enabled_verified": 1})
         self.flush_auth_cache()
         g = f"gated@{DOMAIN}"
-        self.check("P6", "old_password_refused_imap", not self.imap(g, self.pw["gated"]))
-        self.check("P6", "new_password_imap", self.imap(g, self.pw["new"]))
-        self.check("P6", "new_password_smtp", self.smtp(g, self.pw["new"]))
-        self.check("P6", "new_password_dav", self.dav(g, self.pw["new"]))
+        self.expect("P6", "old_password_refused_imap", self.imap, g, self.pw["gated"], "refused")
+        self.expect("P6", "new_password_imap", self.imap, g, self.pw["new"], "ok")
+        self.expect("P6", "new_password_smtp", self.smtp, g, self.pw["new"], "ok")
+        self.expect("P6", "new_password_pop3", self.pop3, g, self.pw["new"], "ok")
+        self.expect("P6", "new_password_dav", self.dav, g, self.pw["new"], "ok")
         shutil.rmtree(tmp, ignore_errors=True)
 
     # ---- P7 ------------------------------------------------------------
     def backup_import(self):
         tmp = Path(tempfile.mkdtemp(prefix="lab-backup-"))
         storage = tmp / "user-data"
+        (storage / "mail" / "mailboxes" / DOMAIN).mkdir(parents=True)  # Maildir(create=True) makes only the leaf
         md = mailbox.Maildir(str(storage / "mail" / "mailboxes" / DOMAIN / "import"), create=True)
         for n in range(1, 6):
             msg = mailbox.MaildirMessage(
