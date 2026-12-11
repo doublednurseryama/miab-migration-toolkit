@@ -29,6 +29,7 @@ import or rollback the operator names (mailcow server time).
 import argparse
 import datetime
 import json
+import re
 from pathlib import Path
 import sys
 
@@ -38,13 +39,20 @@ from target_inventory import _load, _records
 
 
 def _when(text):
-    """ISO/MySQL datetime, or epoch seconds (mailcow's creation value), as naive UTC-or-server time."""
+    """Normalize epoch and ISO timestamps. Offset-free lab database times are UTC."""
     text = str(text).strip()
-    if text.isdigit():
-        return datetime.datetime.fromtimestamp(int(text), datetime.timezone.utc).replace(tzinfo=None)
     try:
-        return datetime.datetime.fromisoformat(text.replace("Z", "+00:00").replace(" ", "T"))
-    except ValueError:
+        if re.fullmatch(r"[0-9]+", text):
+            return datetime.datetime.fromtimestamp(int(text), datetime.timezone.utc)
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}"
+                            r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?", text):
+            return None
+        if text.endswith("-00:00"):  # RFC 3339 unknown local offset
+            return None
+        value = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return (value.replace(tzinfo=datetime.timezone.utc) if value.tzinfo is None
+                else value.astimezone(datetime.timezone.utc))
+    except (ValueError, OverflowError, OSError):
         return None
 
 
@@ -75,7 +83,7 @@ def evaluate(plan, mailboxes, changed_after):
             attrs = m.get("attributes") if isinstance(m.get("attributes"), dict) else {}
             forced = str(attrs.get("force_pw_update", "")) == "1"
             changed_at = _when(attrs.get("passwd_update")) if attrs.get("passwd_update") else None
-            changed = bool(changed_at) and changed_at.replace(tzinfo=None) >= threshold.replace(tzinfo=None)
+            changed = changed_at is not None and changed_at >= threshold
             flags = [str(attrs.get(p, "")) == "1" for p in protos]
             values = [str(attrs.get(p, "")) for p in protos] + [str(attrs.get("force_pw_update", ""))]
             if any(v not in ("0", "1") for v in values):
@@ -109,7 +117,7 @@ def main(argv=None):
     parser.add_argument("--api-dir", required=True, type=Path, help="Saved read-only capture (mailbox_all.json)")
     parser.add_argument("--changed-after", required=True,
                         help="Only count changes at/after this time: the hash import or rollback time "
-                             "(mailcow server time, e.g. 2026-12-11T18:00:00)")
+                             "(use an explicit offset for non-UTC times)")
     parser.add_argument("--out", type=Path, help="Private 0600 file for per-account states and proposed actions")
     args = parser.parse_args(argv)
     try:

@@ -65,6 +65,25 @@ class CredentialGateTests(unittest.TestCase):
         self.assertEqual(summary["state_counts"].get("release_candidate"), None)
         self.assertEqual(summary["state_counts"]["needs_review"], 5)
 
+    def test_timestamp_offsets_and_ambiguous_values(self):
+        threshold = "2026-12-12T00:30:00Z"
+        for value, expected in (
+            ("2026-12-12T01:29:59+01:00", "needs_review"),
+            ("2026-12-11T23:30:00-01:00", "release_candidate"),
+            ("2026-12-12 00:30:00", "release_candidate"),
+            ("2026-12-12", "needs_review"),
+            ("2026-12-12T00:30:00-00:00", "needs_review"),
+            ("2026-12-12T00:30:00+00:99", "needs_review"),
+            ("2026-12-12T00:30:00+not-an-offset", "needs_review"),
+            ("9" * 40, "needs_review"),
+        ):
+            with self.subTest(value=value):
+                capture = [mbox("bravo@one.invalid", force_pw_update="0", passwd_update=value, **ALL0)]
+                _, details = credential_gate.evaluate(PLAN, capture, threshold)
+                self.assertEqual(details[1]["state"], expected)
+        with self.assertRaises(ValueError):
+            credential_gate.evaluate(PLAN, CAPTURE, "2026-12-12")
+
     def test_threshold_required_and_creation_epoch_is_not_a_change(self):
         with self.assertRaises(ValueError):
             credential_gate.evaluate(PLAN, CAPTURE, None)

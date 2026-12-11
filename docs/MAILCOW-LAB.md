@@ -32,10 +32,12 @@ Run 48846462031 (commit 897a731): **37 of 37 checks passed**, with no failed, sk
 
 **Operational requirement:** create every domain with `restart_sogo=1` (or restart `sogo-mailcow` afterwards). mailcow's API description says "SOGo sees the new domain only after a restart", and the default is 0. Without it, DAV and ActiveSync for that domain fail with 403 even for correct passwords. The planner now sets `restart_sogo: 1` on every `create_domain`.
 
+## Review correction coverage
+
+The credential review branch binds SQL and Dovecot operations to the local Docker engine, explicit Compose configuration and exact containers provisioned by this harness. P8 now checks that a simulated flush failure leaves rollback incomplete and that a subsequent recovery flushes and revokes sessions. Earlier run totals above apply to their original commits.
+
 ## Not covered by this lab
 
-- A toolkit command that writes preserved hashes. The lab writes them with one guarded SQL statement; a reviewed import step is not designed yet.
-- Rollback to the previous hash, and whether mailcow rewrites the hash with `MAILCOW_PASS_SCHEME` after a change.
 - ManageSieve, ActiveSync (EAS) and SOGo web login with a preserved hash.
 - The dsync wrapper over SSH, alias-domain equivalence, and app passwords.
 - Real MIAB data, real backups, remote backends, production sizes and timing.

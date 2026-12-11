@@ -95,6 +95,7 @@ class Lab:
                    for name in ("gated", "open", "temp", "new", "wrong", "api_hash", "later_g", "later_o")}
         self.src_hash = {}
         self.ca = None
+        self.project = "miablab-" + secrets.token_hex(16)
 
     # ---- helpers -------------------------------------------------------
     def secrets(self):
@@ -123,7 +124,8 @@ class Lab:
         return r
 
     def compose(self, *args, input_text=None, check=True):
-        return self.sh("docker", "compose", *args, input_text=input_text, check=check)
+        return self.sh(*hash_import.lab_compose(self.mc.resolve(), self.project), *args,
+                       input_text=input_text, check=check)
 
     def dovecot(self, *args, input_text=None, check=True):
         return self.compose("exec", "-T", "dovecot-mailcow", *args, input_text=input_text, check=check)
@@ -142,12 +144,18 @@ class Lab:
 
     # ---- P1 ------------------------------------------------------------
     def up(self):
+        hash_import.check_docker_environment()
         self.work.mkdir(parents=True, exist_ok=True)
         if not self.mc.exists():
             self.sh("git", "init", "-q", str(self.mc), cwd=self.work)
             self.sh("git", "remote", "add", "origin", "https://github.com/mailcow/mailcow-dockerized.git")
             self.sh("git", "fetch", "-q", "--depth", "1", "origin", MAILCOW_COMMIT)
             self.sh("git", "checkout", "-q", "FETCH_HEAD")
+        env_file = self.mc / ".env"
+        if not env_file.exists() and not env_file.is_symlink():
+            env_file.symlink_to("mailcow.conf")
+        if not env_file.is_symlink() or env_file.resolve() != (self.mc / "mailcow.conf").resolve():
+            raise LabCommandError("unexpected Compose environment file")
         # ENABLE_IPV6=false skips mailcow's IPv6/daemon.json configuration (runners have no IPv6).
         env = dict(os.environ, MAILCOW_HOSTNAME=HOST, MAILCOW_TZ="UTC", SKIP_CLAMD="y", ENABLE_IPV6="false")
         r = subprocess.run(["./generate_config.sh", "--dev"], cwd=self.mc, env=env, input="y\n", text=True,
@@ -158,12 +166,17 @@ class Lab:
         for key, value in {"SKIP_LETS_ENCRYPT": "y", "SKIP_IP_CHECK": "y", "SKIP_HTTP_VERIFICATION": "y",
                            "SKIP_FTS": "y", "SKIP_OLEFY": "y", "API_KEY": self.api_key,
                            "API_ALLOW_FROM": "0.0.0.0/0,::/0", "ENABLE_IPV6": "false",
+                           "COMPOSE_PROJECT_NAME": self.project,
                            # run 48844378464: unbound's healthcheck (external DNS) failed on the runner
                            "SKIP_UNBOUND_HEALTHCHECK": "y"}.items():
             conf = re.sub(rf"^#?\s*{key}=.*$", f"{key}={value}", conf, flags=re.M) if re.search(
                 rf"^#?\s*{key}=", conf, re.M) else conf + f"\n{key}={value}\n"
         (self.mc / "mailcow.conf").write_text(conf)
         os.chmod(self.mc / "mailcow.conf", 0o600)
+        self.private_json(self.mc / hash_import.LAB_OVERRIDE, {"services": {
+            service: {"labels": {hash_import.LAB_LABEL: self.project}}
+            for service in hash_import.LAB_SERVICES
+        }})
         hosts = Path("/etc/hosts")
         if HOST not in hosts.read_text():
             with hosts.open("a") as f:
@@ -176,6 +189,13 @@ class Lab:
                 {"phase": "P1", "event": "compose_up_retried", "first_error": self.redact(str(first))[-600:]})
             time.sleep(30)
             self.compose("up", "-d")
+        self.private_json(self.mc / hash_import.LAB_BINDING, {
+            "project": self.project,
+            "files": hash_import.lab_file_digests(self.mc),
+            "engine": self.sh(*hash_import.DOCKER, "info", "--format", "{{.ID}}").stdout.strip(),
+            "containers": {service: self.compose("ps", "--no-trunc", "-q", service).stdout.strip()
+                           for service in hash_import.LAB_SERVICES},
+        })
         self.ca = self.mc / "data" / "assets" / "ssl" / "cert.pem"
         deadline = time.time() + 900
         while time.time() < deadline:
@@ -560,10 +580,7 @@ class Lab:
 class _NoFlush(hash_import.ComposeTarget):
     """Rollback without the cache flush and kick, to measure what the flush prevents."""
     def flush(self):
-        pass
-
-    def kick(self, address):
-        return False
+        raise hash_import.ImportRefused("synthetic cache flush failure")
 
 
 class _StopBeforeSecond(hash_import.ComposeTarget):
@@ -623,10 +640,12 @@ def _p8(lab):
     held.starttls(ssl_context=lab._loose())
     held.login(g, lab.pw["new"])
     r = run(plan_g, _NoFlush(lab.mc))
-    lab.check("P8", "rollback_verified", r["result_counts"] == {"rolled_back_verified": 1}, counts=r["result_counts"])
+    lab.check("P8", "rollback_blocked_until_cache_flush", r["stopped_early"] and not r["cache_flushed"],
+              counts=r["result_counts"])
     lab.expect("P8", "auth_cache_masks_rollback_without_flush", lab.imap, g, lab.pw["new"], "ok")
-    t.flush()
-    lab.check("P8", "kick_accepted", t.kick(g))
+    recovered = run(plan_g, t)
+    lab.check("P8", "recovery_flush_and_kick_accepted", recovered["recovery_flush"]
+              and recovered["kicked"] == 1 and not recovered["stopped_early"] and not recovered["refused"])
     time.sleep(3)
     try:
         held.noop()
@@ -664,12 +683,13 @@ def _p8(lab):
          "params": {"force_pw_update": 0, "credential": "preserve_source_hash"}}]})
     t.flush()
     lab.expect("P8", "later_password_works_before_interrupted_run", lab.imap, o, lab.pw["later_o"], "ok")
+    before_receipts = set(receipts.glob("hash-rollback-*.json"))
     try:
         run(plan_both, _StopBeforeSecond(lab.mc))
         interrupted = False
     except KeyboardInterrupt:
         interrupted = True
-    last = sorted(receipts.glob("hash-rollback-*.json"), key=lambda f: f.stat().st_mtime_ns)[-1]
+    last, = set(receipts.glob("hash-rollback-*.json")) - before_receipts
     rec = json.loads(last.read_text())
     lab.check("P8", "interrupted_run_recorded_and_flushed", interrupted and rec["interrupted"]
               and rec["cache_flushed"] and (receipts / hash_import.MARKER).exists(), counts=rec["result_counts"])

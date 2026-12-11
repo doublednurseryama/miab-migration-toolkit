@@ -36,12 +36,13 @@ class FakeTarget:
                     "imported": r["password"] == hashes[a], "attributes": dict(r["attributes"])}
                 for a, r in self.rows.items() if a in addresses}
 
-    def swap(self, address, value, fingerprint, expect, regate=False):
+    def swap(self, address, value, fingerprint, expect, regate=False, observed=None):
         if self.before_swap:
             self.before_swap(address)
         r = self.rows[address]
         ok = (r["authsource"] == "mailcow" and fp(r["password"]) == fingerprint
-              and (regate or all(r["attributes"].get(k) == v for k, v in expect.items())))
+              and (r["attributes"] == observed if regate
+                   else all(r["attributes"].get(k) == v for k, v in expect.items())))
         if ok:
             r["password"] = value
             if regate:
@@ -77,14 +78,16 @@ class HashImportTests(unittest.TestCase):
         rows.update(over)
         return FakeTarget(rows)
 
-    def receipt(self):
-        files = sorted(self.receipts.glob("hash-*.json"), key=lambda f: f.stat().st_mtime_ns)
-        for f in files:  # every receipt, import and rollback: private and free of secrets
+    def read_receipts(self):
+        receipts = {}
+        for f in self.receipts.glob("hash-*.json"):
             self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
             text = f.read_text()
             for secret in (H1, H2, SALT, fp("{BLF-CRYPT}$2y$random-from-api")):
                 self.assertNotIn(secret, text)
-        return json.loads(files[-1].read_text())
+            receipts[f] = json.loads(text)
+        self.assertTrue(receipts)
+        return receipts
 
     def test_strict_hash_patterns(self):
         self.assertEqual(hi.check_hash(H1), H1)
@@ -107,6 +110,13 @@ class HashImportTests(unittest.TestCase):
         with self.assertRaises(hi.ImportRefused):
             hi.check_lab_hostname(hi.mailcow_hostname(self.dir))
 
+    def test_lab_hostname_alone_does_not_allow_docker_exec(self):
+        (self.dir / "mailcow.conf").write_text("MAILCOW_HOSTNAME=mail.example.invalid\n")
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        with self.assertRaises(hi.ImportRefused):
+            hi.ComposeTarget(self.dir, runner=runner).flush()
+        runner.assert_not_called()
+
     def test_preflight_only_by_default(self):
         t = self.target()
         out = hi.run(t, self.plan, self.hashes, self.receipts)
@@ -114,7 +124,7 @@ class HashImportTests(unittest.TestCase):
         self.assertEqual(t.rows["alpha@one.invalid"]["password"], "{BLF-CRYPT}$2y$random-from-api")
         self.assertEqual(t.flushed, 0)
         self.assertFalse(out["migration_ready"])
-        self.receipt()
+        self.read_receipts()
 
     def test_execute_imports_verifies_flushes_and_is_idempotent(self):
         t = self.target()
@@ -127,7 +137,7 @@ class HashImportTests(unittest.TestCase):
         again = hi.run(t, self.plan, self.hashes, self.receipts, execute=True)
         self.assertEqual(again["result_counts"], {"already_imported": 2})
         self.assertEqual(t.flushed, 1)
-        self.receipt()
+        self.read_receipts()
 
     def test_preflight_refuses_whole_run(self):
         cases = {
@@ -148,6 +158,104 @@ class HashImportTests(unittest.TestCase):
         self.assertEqual(out["result_counts"]["not_on_target"], 1)
         with self.assertRaises(hi.ImportRefused):  # missing from source
             hi.run(self.target(), self.plan, {"alpha@one.invalid": H1}, self.receipts)
+
+    def test_imported_hash_still_requires_planned_gate(self):
+        address = "alpha@one.invalid"
+        t = self.target(**{address: row({**GATED, "imap_access": "1"}, H1)})
+        result = hi.run(t, self.plan, self.hashes, self.receipts, execute=True)
+        self.assertEqual(result["refused"], "preflight")
+        self.assertEqual(result["result_counts"]["gate_state_differs_from_plan"], 1)
+        self.plan[address].pop("imap_access")
+        with self.assertRaisesRegex(hi.ImportRefused, "unsafe planned credential gate"):
+            hi.run(t, self.plan, self.hashes, self.receipts, execute=True)
+
+    def test_lost_write_acknowledgement_requires_recovery(self):
+        t = self.target()
+        swap = t.swap
+
+        def lose_ack(*args, **kwargs):
+            swap(*args, **kwargs)
+            raise OSError("synthetic acknowledgement loss")
+
+        t.swap = lose_ack
+        result = hi.run(t, self.plan, self.hashes, self.receipts, execute=True)
+        self.assertTrue(result["stopped_early"])
+        self.assertTrue((self.receipts / hi.MARKER).exists())
+        self.assertEqual(t.flushed, 1)
+        t.swap = swap
+        result = hi.run(t, self.plan, self.hashes, self.receipts, execute=True)
+        self.assertTrue(result["recovery_flush"])
+        self.assertEqual(result["result_counts"], {"already_imported": 1, "imported_verified": 1})
+        self.assertFalse((self.receipts / hi.MARKER).exists())
+
+    def test_flush_and_revocation_failures_block_rollback(self):
+        t = self.target()
+        flush, kick = t.flush, t.kick
+        t.flush = mock.Mock(side_effect=OSError)
+        result = hi.run(t, self.plan, self.hashes, self.receipts, execute=True, mode="rollback")
+        self.assertTrue(result["stopped_early"])
+        self.assertTrue((self.receipts / hi.MARKER).exists())
+        t.flush = flush
+        t.kick = mock.Mock(return_value=False)
+        result = hi.run(t, self.plan, self.hashes, self.receipts, execute=True, mode="rollback")
+        self.assertEqual(result["refused"], "unresolved_recovery")
+        self.assertTrue((self.receipts / hi.MARKER).exists())
+        t.kick = kick
+        result = hi.run(t, self.plan, self.hashes, self.receipts, execute=True, mode="rollback")
+        self.assertFalse(result["stopped_early"])
+        self.assertCountEqual(t.kicked, self.plan)
+        self.assertFalse((self.receipts / hi.MARKER).exists())
+
+    def test_interrupted_rollback_recovery_preserves_uncertain_state(self):
+        t = self.target()
+        address = "alpha@one.invalid"
+        swap = t.swap
+
+        def stop_after_write(*args, **kwargs):
+            swap(*args, **kwargs)
+            raise hi.Interrupted()
+
+        t.swap = stop_after_write
+        with self.assertRaises(hi.Interrupted):
+            hi.run(t, self.plan, self.hashes, self.receipts, execute=True, mode="rollback")
+        self.assertTrue((self.receipts / hi.MARKER).exists())
+        self.assertEqual(t.rows[address]["password"], H1)
+        t.rows[address]["attributes"]["imap_access"] = "1"
+        t.swap = mock.Mock(side_effect=AssertionError("drift must not be overwritten"))
+        result = hi.run(t, self.plan, self.hashes, self.receipts, execute=True, mode="rollback")
+        self.assertEqual(result["refused"], "unresolved_recovery")
+        self.assertTrue((self.receipts / hi.MARKER).exists())
+        t.swap.assert_not_called()
+        t.rows[address]["attributes"]["imap_access"] = "0"
+        t.swap = swap
+        result = hi.run(t, self.plan, self.hashes, self.receipts, execute=True, mode="rollback")
+        self.assertEqual(result["result_counts"], {"already_rolled_back": 1, "rolled_back_verified": 1})
+        self.assertFalse((self.receipts / hi.MARKER).exists())
+
+    def test_rollback_does_not_overwrite_concurrent_gate_change(self):
+        t = self.target()
+        t.before_swap = lambda a: t.rows[a]["attributes"].update(imap_access="1")
+        result = hi.run(t, self.plan, self.hashes, self.receipts, execute=True, mode="rollback")
+        self.assertEqual(result["result_counts"], {"changed_concurrently": 1})
+        self.assertEqual(t.rows["alpha@one.invalid"]["attributes"]["imap_access"], "1")
+
+    def test_unsafe_receipt_directory_refused(self):
+        self.receipts.mkdir(mode=0o755)
+        self.receipts.chmod(0o755)
+        with self.assertRaises(hi.ImportRefused):
+            hi.run(self.target(), self.plan, self.hashes, self.receipts)
+        self.receipts.chmod(0o700)
+        alias = self.dir / "link"
+        alias.symlink_to(self.receipts, target_is_directory=True)
+        with self.assertRaises(hi.ImportRefused):
+            hi.run(self.target(), self.plan, self.hashes, alias)
+        other = self.dir / "other"
+        other.write_text("unrelated")
+        other.chmod(0o600)
+        (self.receipts / hi.MARKER).symlink_to(other)
+        with self.assertRaises(OSError):
+            hi.run(self.target(), self.plan, self.hashes, self.receipts)
+        self.assertEqual(other.read_text(), "unrelated")
         with self.assertRaises(hi.ImportRefused):  # unverified/malformed source hash
             hi.run(self.target(), self.plan, {**self.hashes, "bravo@one.invalid": "{PLAIN}x"}, self.receipts)
 
@@ -195,7 +303,7 @@ class HashImportTests(unittest.TestCase):
         self.assertEqual(again["result_counts"], {"already_rolled_back": 2})
         self.assertEqual(t.flushed, 1)
         self.assertTrue(sorted(self.receipts.glob("hash-rollback-*.json")))
-        self.receipt()
+        self.read_receipts()
 
     def test_rollback_never_overwrites_a_concurrent_change(self):
         t = self.target()
@@ -216,7 +324,7 @@ class HashImportTests(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             hi.run(t, self.plan, self.hashes, self.receipts, execute=True)
         self.assertEqual(t.flushed, 1)  # the first write is never left behind a cached success
-        receipt = self.receipt()
+        receipt, = self.read_receipts().values()
         self.assertTrue(receipt["interrupted"])
         self.assertTrue(receipt["cache_flushed"])
         self.assertTrue((self.receipts / hi.MARKER).exists())
@@ -227,17 +335,26 @@ class HashImportTests(unittest.TestCase):
         self.assertFalse((self.receipts / hi.MARKER).exists())
         t.before_swap = lambda a: (_ for _ in ()).throw(hi.Interrupted())
         t.rows["alpha@one.invalid"]["password"] = "{BLF-CRYPT}$2y$reset"
+        previous_receipts = self.read_receipts()
         with self.assertRaises(hi.Interrupted):
             hi.run(t, self.plan, self.hashes, self.receipts, execute=True)
-        self.assertTrue(self.receipt()["interrupted"])
+        receipts = self.read_receipts()
+        new_receipt, = receipts.keys() - previous_receipts.keys()
+        self.assertTrue(receipts[new_receipt]["interrupted"])
 
     def test_killed_process_releases_lock_and_next_run_recovers(self):
-        # A process killed with SIGKILL writes no receipt; the kernel releases its lock, and its marker
-        # makes the next executing run flush the auth cache before anything else.
-        self.receipts.mkdir(mode=0o700)
+        t = self.target()
+        hi.run(t, self.plan, self.hashes, self.receipts, execute=False)
+        address = "alpha@one.invalid"
+        state = t.read([address], self.hashes)[address]
+        after = {**state, "pw_fp": fp(H1)}
+        marker = {"binding": hi.digest(["synthetic", "import", self.plan,
+                                         {a: hi.digest(v) for a, v in self.hashes.items()}]),
+                  "operations": {address: {"before": hi.row_digest(state), "after": hi.row_digest(after),
+                                           "outcome": "pending"}}}
         code = ("import fcntl,os,signal,sys; d=sys.argv[1]; l=open(d+'/.lock','a'); fcntl.flock(l,fcntl.LOCK_EX);"
-                "open(d+'/.in-progress','w').write('{}'); os.kill(os.getpid(), signal.SIGKILL)")
-        r = subprocess.run([__import__("sys").executable, "-c", code, str(self.receipts)])
+                "os.umask(0o077); open(d+'/.in-progress','w').write(sys.argv[2]); os.kill(os.getpid(), signal.SIGKILL)")
+        r = subprocess.run([__import__("sys").executable, "-c", code, str(self.receipts), json.dumps(marker)])
         self.assertEqual(r.returncode, -9)
         t = self.target()
         dry = hi.run(t, self.plan, self.hashes, self.receipts)
@@ -286,11 +403,13 @@ class HashImportTests(unittest.TestCase):
         sql = hi.update_sql("alpha@one.invalid", H1, "0" * 64, GATED)
         self.assertIn("SHA2(password,256)='" + "0" * 64 + "'", sql)
         self.assertNotIn("JSON_SET", sql)
-        back = hi.update_sql("alpha@one.invalid", H1, "0" * 64, GATED, regate=True)
+        back = hi.update_sql("alpha@one.invalid", H1, "0" * 64, GATED, regate=True,
+                             observed={"imap_access": "1"})
         update, _, check = back.partition("SELECT ROW_COUNT();")
         self.assertIn("JSON_SET(attributes,'$.dav_access','0'", update)
         self.assertIn(",'$.force_pw_update','1'", update)
-        self.assertNotIn("JSON_EXTRACT", update)  # rollback has no gate precondition
+        self.assertIn("JSON_EXTRACT(attributes,'$.imap_access')) <=> '1'", update)
+        self.assertIn("JSON_EXTRACT(attributes,'$.dav_access')) <=> NULL", update)
         self.assertIn("JSON_EXTRACT(attributes,'$.imap_access'))='0'", check)  # but verifies the new gate
         self.assertIn("JSON_EXTRACT(attributes,'$.imap_access'))='0'", sql)
         self.assertNotIn("passwd_update", sql)
@@ -304,10 +423,38 @@ class HashImportTests(unittest.TestCase):
 
     def test_compose_target_keeps_secrets_off_command_lines(self):
         calls = []
+        project = "miablab-" + "a" * 32
+        containers = dict(zip(hi.LAB_SERVICES, ("a" * 64, "b" * 64)))
+        (self.dir / "mailcow.conf").write_text("MAILCOW_HOSTNAME=mail.example.invalid\n")
+        (self.dir / ".env").symlink_to("mailcow.conf")
+        for name in hi.LAB_FILES[:2]:
+            (self.dir / name).write_text("{}")
+        marker = self.dir / hi.LAB_BINDING
+        marker.write_text(json.dumps({"project": project, "files": hi.lab_file_digests(self.dir),
+                                      "engine": "synthetic-engine", "containers": containers}))
+        marker.chmod(0o600)
+        altered_label = False
 
         def runner(cmd, input=None, **kw):
             calls.append((cmd, input))
-            if "doveadm" in cmd:
+            if "info" in cmd:
+                out = "synthetic-engine"
+            elif "config" in cmd:
+                out = json.dumps({"name": project, "services": {s: {"labels": {hi.LAB_LABEL: project}}
+                                                                for s in hi.LAB_SERVICES}})
+            elif "ps" in cmd:
+                out = containers[cmd[-1]]
+            elif "inspect" in cmd:
+                service = next(s for s, container in containers.items() if container == cmd[-1])
+                labels = {hi.LAB_LABEL: project, "com.docker.compose.project": project,
+                          "com.docker.compose.service": service,
+                          "com.docker.compose.project.working_dir": str(self.dir),
+                          "com.docker.compose.project.config_files": ",".join(
+                              str(self.dir / n) for n in hi.LAB_FILES[:2])}
+                if altered_label:
+                    labels[hi.LAB_LABEL] = "other"
+                out = json.dumps([{"Id": cmd[-1], "State": {"Running": True}, "Config": {"Labels": labels}}])
+            elif "doveadm" in cmd:
                 out = ""
             elif input.startswith("SELECT JSON_OBJECT"):
                 out = json.dumps({"username": "alpha@one.invalid", "authsource": "mailcow", "pw_fp": "1" * 64,
@@ -325,6 +472,21 @@ class HashImportTests(unittest.TestCase):
             self.assertNotIn(H1, argv)
             self.assertNotIn("MYSQL_PWD=", argv.replace('MYSQL_PWD="$MYSQL_PASSWORD"', ""))
         self.assertEqual(calls[-1][0][-4:], ("doveadm", "auth", "cache", "flush"))
+        self.assertEqual(calls[-1][0][5], containers["dovecot-mailcow"])
+        self.assertTrue(all(cmd[:len(hi.DOCKER)] == hi.DOCKER for cmd, _ in calls))
+
+        altered_label = True
+        with self.assertRaisesRegex(hi.ImportRefused, "running container does not match"):
+            hi.ComposeTarget(self.dir, runner=runner).flush()
+        with mock.patch.dict(os.environ, {"DOCKER_CONTEXT": "remote"}):
+            with self.assertRaisesRegex(hi.ImportRefused, "overrides are forbidden"):
+                hi.ComposeTarget(self.dir, runner=runner).flush()
+        (self.dir / hi.LAB_OVERRIDE).write_text('{"changed": true}')
+        with self.assertRaisesRegex(hi.ImportRefused, "configuration does not match"):
+            hi.ComposeTarget(self.dir, runner=runner).flush()
+        marker.unlink()
+        with self.assertRaisesRegex(hi.ImportRefused, "missing synthetic lab binding"):
+            hi.ComposeTarget(self.dir, runner=runner).flush()
 
         def failing(cmd, **kw):
             return subprocess.CompletedProcess(cmd, 1, "", "ERROR 1045 secret detail")
