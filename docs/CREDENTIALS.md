@@ -67,7 +67,9 @@ The owner decided on 2026-12-11 that webmail is **locked during migration by def
 
 Shared no-login mailboxes carry no webmail flag.
 
-**Strength of the lock (source-read @ 4721f2e; lab P11 measures it):** `sogo_access` steers the redirect after a UI login (triggers.user.inc.php L86). The SSO endpoint `sogo-auth.php?login=` checks `pending_pw_update` and tenancy but not `sogo_access`, and SOGo's user source does not filter on it either. So a signed-in user who opens the SSO URL directly may still reach webmail. P11 records the observed outcome in the lab report notes. If the lock must be strict, that needs a mailcow-side change (owner decision).
+**Strength of the lock: redirect-only (lab-verified, runs 48876146711 and 48876151924).** With `sogo_access=0`, a UI login after the forced change lands on `/user`, not in webmail. But opening `/sogo-auth.php?login=<own address>` from that signed-in session **still opens SOGo webmail**. The source agrees (@ 4721f2e): `sogo_access` steers only the post-login redirect (triggers.user.inc.php L86), the SSO endpoint checks `pending_pw_update` and tenancy but not `sogo_access`, and SOGo's user source does not filter on it. P11 asserts this as a known limitation, so a mailcow change in either direction is noticed.
+
+So "locked" keeps webmail out of the normal path but does not stop a user who opens the SSO URL directly. The user has already replaced the preserved password at that point, so this is not a credential exposure. A strict lock needs a mailcow-side change (owner decision), for example a site-specific nginx rule for `/sogo-auth.php` or an upstream fix so the SSO endpoint checks `sogo_access`. Neither is implemented.
 
 ### Selectable credential methods
 
