@@ -531,6 +531,26 @@ def run(lab, fetch_fields, host, base_domain):
              ["ip", "link", "set", "rhext0", "up"], ["ip", "-n", ns, "addr", "add", f"{ext}/30", "dev", "rhext1"],
              ["ip", "-n", ns, "link", "set", "rhext1", "up"], ["ip", "-n", ns, "link", "set", "lo", "up"],
              ["ip", "-n", ns, "route", "add", "default", "via", gw]]
+    # Run 48892978457: postscreen refused the documentation-range client via zen.spamhaus.org (mailcow enables the
+    # open Spamhaus lists when its ASN check passes). Lab only: mailcow's operator-editable dns_blocklists.cf with
+    # comments only disables postscreen DNSBL for this probe; the original file is restored afterwards.
+    dnsbl = lab.mc / "data" / "conf" / "postfix" / "dns_blocklists.cf"
+    dnsbl_saved = dnsbl.read_text() if dnsbl.exists() else None
+
+    def restart_postfix():
+        lab.sh("docker", "compose", "restart", "postfix-mailcow")
+        end = time.time() + 180
+        while time.time() < end:
+            try:
+                with smtplib.SMTP("127.0.0.1", 25, timeout=15) as c:
+                    if c.noop()[0] == 250:
+                        return True
+            except (smtplib.SMTPException, OSError):
+                time.sleep(3)
+        return False
+
+    dnsbl.write_text("# Lab: postscreen DNSBL disabled for the synthetic external client.\n")
+    check("lab_postfix_restarted_without_dnsbl", restart_postfix())
     Path(f"/etc/netns/{ns}").mkdir(parents=True, exist_ok=True)
     Path(f"/etc/netns/{ns}/hosts").write_text(f"127.0.0.1 localhost\n{primary} {host}\n")
     try:
@@ -545,6 +565,13 @@ def run(lab, fetch_fields, host, base_domain):
         subprocess.run(["ip", "netns", "del", ns], capture_output=True)
         subprocess.run(["ip", "link", "del", "rhext0"], capture_output=True)
         shutil.rmtree(f"/etc/netns/{ns}", ignore_errors=True)
+        if dnsbl_saved is None:
+            dnsbl.unlink(missing_ok=True)
+        else:
+            dnsbl.write_text(dnsbl_saved)
+        restored = restart_postfix()
+    check("lab_postfix_dnsbl_config_restored", restored and (dnsbl.read_text() if dnsbl.exists() else None)
+          not in ("# Lab: postscreen DNSBL disabled for the synthetic external client.\n",))
     res = result("external.json")
     sm = res.get("summary", {})
     check("inbound_client_address_is_external", clients == [ext], clients=clients)
