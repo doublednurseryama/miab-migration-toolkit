@@ -1,6 +1,6 @@
 # MIAB Migration Toolkit
 
-**Status: Experimental development — read-only, offline inventory and compatibility report; not ready for production migration.**
+**Status: Experimental development — offline inventory and compatibility reporting, with credential writes restricted to synthetic labs.**
 
 Start with [current status](docs/STATUS.md) and [agent onboarding](AGENTS.md).
 

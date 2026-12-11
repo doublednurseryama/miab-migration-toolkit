@@ -1,17 +1,17 @@
-# Credentials — research note and lab test design
+# Credentials — synthetic lab evidence and design
 
-Status: research only. Nothing in this repository reads, moves or writes password hashes. Any write to a target database needs explicit owner approval, an isolated lab and the test below.
+Status: the guarded hash import and rollback commands execute only against a bound disposable lab. Production credential migration requires separate owner authorization.
 
 ## Findings
 
 - **Source.** MIAB stores Dovecot-style hashes in `users.password`, normally `{SHA512-CRYPT}` produced by `doveadm pw` (mail-in-a-box `management/mailconfig.py`). `inventory.py` counts schemes by prefix only, inside SQLite; a prefix is not proof that a hash is valid.
-- **mailcow API.** `add/mailbox` and `edit/mailbox` accept only plaintext and always hash it themselves (data/web/inc/functions.mailbox.inc.php in mailcow-dockerized @ 4721f2e: `hash_password($password)`, or a random password for shared mailboxes). There is no API field for importing a hash.
-- **mailcow verification.** According to the mailcow documentation (models/model-passwd), mailcow can verify a user against an existing hash of a read-only scheme stored in its database, and SHA512-CRYPT is on that list and marked SOGo-compatible. New passwords are always hashed with `MAILCOW_PASS_SCHEME` (default BLF-CRYPT). After hashes are changed in the `mailbox` table, the SOGo container must be restarted so that its view is refreshed.
+- **mailcow API.** The normal create and edit paths use `hash_password()`. The pinned synthetic P8 run also verified that `edit/mailbox` accepts a prefixed SHA512-CRYPT value and stores it verbatim. That API method sets `passwd_update` and lacks the guarded SQL path’s compare-and-swap.
+- **mailcow verification.** According to the mailcow documentation (models/model-passwd), mailcow can verify a user against an existing hash of a read-only scheme stored in its database, and SHA512-CRYPT is on that list and marked SOGo-compatible. The tested plaintext UI change produced `MAILCOW_PASS_SCHEME` (BLF-CRYPT in the lab). This was separate from the SOGo restart required when provisioning a domain.
 - **mailcow login paths (source-read, mailcow-dockerized 2026-11b @ 4721f2e).** Every mailbox login is checked by `verify_hash()` in data/web/inc/functions.inc.php: Dovecot (IMAP, POP3, Sieve and SMTP AUTH, which Postfix asks Dovecot about) through the Lua passdb and `mailcowauth.php` → `user_login(..., is_internal)`; DAV and ActiveSync through nginx `auth_request` → `sogo-auth.php` → `check_login` with service `DAV`/`EAS`; the UI directly. `verify_hash()` accepts `{SHA512-CRYPT}` (and the other crypt schemes) through PHP `password_verify()`. SOGo's own login form cannot be used: its view holds a random hash, so SOGo is reached only by SSO from the UI. Accounts with two-factor authentication are refused direct protocol logins with the account password (they must use app passwords).
 - **Lab evidence (Dovecot lab, synthetic; CI run 48834406927):** mailcow's own `verify_hash()`, fetched at the pinned commit and run with php-cli, accepts `doveadm pw -s SHA512-CRYPT` hashes exactly as MIAB stores them (default rounds and `rounds=10000`) and rejects a wrong password (`tests/test_lab_dovecot.py::test_6`, `lab/mailcow_verify.py`). This covers the verifier only, not the write into `mailbox.password` or the SOGo refresh.
-- **Consequence.** Keeping existing passwords would mean writing the source hash into the target `mailbox.password` column directly, outside the supported API, and then restarting SOGo. The toolkit implements this database write only for its disposable lab, as described below.
+- **Consequence.** The toolkit’s guarded path writes directly to `mailbox.password` and checks concurrent changes. It is implemented only for the disposable lab.
 
-`compat.py` reports the scheme counts against those documented lists (`doc_verify_and_sogo`, `doc_verify_not_sogo`, `not_documented_or_unknown`). These counts are documentation claims, not lab evidence. `lab_verified` stays 0 until the test below passes.
+`compat.py` reports the scheme counts against those documented lists (`doc_verify_and_sogo`, `doc_verify_not_sogo`, `not_documented_or_unknown`). The documentation classes are separate from `lab_verified`, which counts SHA512-CRYPT based on the synthetic lab.
 
 ## Options (owner decision)
 
@@ -33,7 +33,7 @@ Options can be mixed: unrecognized or unsupported schemes always fall back to op
 
 ## Guarded hash import (`miabmig hash-import`, lab only)
 
-mailcow's API accepts plaintext only, so preserved hashes are written to `mailbox.password` by `hash_import.py`, which reads the private provisioning plan and a read-only `users.sqlite` snapshot and runs on the mailcow host:
+The guarded SQL path writes preserved hashes to `mailbox.password` by `hash_import.py`, which reads the private provisioning plan and a read-only `users.sqlite` snapshot and runs on the mailcow host:
 
 - Only mailboxes the plan marks `credential: preserve_source_hash` with status `proposed`. Plan and source database must be files without group/other access.
 - The hash scheme must be lab-verified (`compat.VERIFIED_IMPORT_SCHEMES`) and match a strict pattern (SHA512-CRYPT: `$6$`, optional `rounds=`, salt up to 16, 86-character digest). That pattern is also what makes the SQL literal safe.
@@ -61,7 +61,7 @@ All methods remain available; the plan records one per account and the owner cho
 | `coordinated_rotation` | service accounts, rotated with their consumers | planned |
 | `mailcow_shared_no_login` | `shared=1` mailbox without login | lab-verified |
 
-Lab result (CI run 48846462031, docs/MAILCOW-LAB.md): steps 3–4 and 7 passed for SHA512-CRYPT over IMAP, POP3, SMTP and DAV, together with the forced change and flag release; `VERIFIED_IMPORT_SCHEMES` is now {SHA512-CRYPT}. Still open: SOGo web login, ManageSieve and EAS in step 4, and steps 5–6. When domains are created, SOGo must be restarted (`restart_sogo=1`), or DAV answers 403.
+Lab result (CI run 48846462031, docs/MAILCOW-LAB.md): steps 3–4 and 7 passed for SHA512-CRYPT over IMAP, POP3, SMTP and DAV, together with the forced change and flag release; `VERIFIED_IMPORT_SCHEMES` is now {SHA512-CRYPT}. The later P8 run 48857004856 covered the UI hash rewrite and rollback (steps 5–6). SOGo web SSO, ManageSieve and EAS remain open. When domains are created, SOGo must be restarted (`restart_sogo=1`), or DAV answers 403.
 
 ## Forced change on first login (owner requirement)
 

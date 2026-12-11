@@ -117,6 +117,21 @@ class HashImportTests(unittest.TestCase):
             hi.ComposeTarget(self.dir, runner=runner).flush()
         runner.assert_not_called()
 
+    def test_session_kick_accepts_confirmed_no_sessions_only(self):
+        t = hi.ComposeTarget(self.dir)
+        for code, output, error, expected in (
+            (0, "kicked connections from the following users:\nalpha@one.invalid\n", "", True),
+            (0, "warning: other connections would also be kicked\nalpha@one.invalid\n", "", False),
+            (0, "kicked connections from the following users:\nbravo@one.invalid\n", "", False),
+            (os.EX_NOHOST, "no users kicked\n", "", True),
+            (os.EX_NOHOST, "no users kicked\n", "anvil unavailable", False),
+            (os.EX_NOHOST, "", "", False),
+            (1, "no users kicked\n", "", False),
+        ):
+            with self.subTest(code=code, output=output, error=error):
+                with mock.patch.object(t, "_run", return_value=subprocess.CompletedProcess([], code, output, error)):
+                    self.assertEqual(t.kick("alpha@one.invalid"), expected)
+
     def test_preflight_only_by_default(self):
         t = self.target()
         out = hi.run(t, self.plan, self.hashes, self.receipts)

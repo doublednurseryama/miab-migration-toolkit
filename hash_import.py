@@ -1,8 +1,7 @@
 """Guarded import of preserved MIAB password hashes into mailcow (LAB ONLY, operator-run).
 
-mailcow's API accepts plaintext passwords only, so a preserved hash has to be
-written to `mailbox.password` in mailcow's database. This tool does that for
-the mailboxes a reviewed private provisioning plan marks
+This command writes directly to `mailbox.password` and checks for
+concurrent changes. It acts on mailboxes a reviewed private plan marks
 `credential: preserve_source_hash` with status `proposed`:
 
 1. Source: reads each hash from a read-only MIAB `users.sqlite` snapshot. The
@@ -335,8 +334,18 @@ class ComposeTarget:
         self._exec("dovecot-mailcow", "doveadm", "auth", "cache", "flush")
 
     def kick(self, address):
-        """End open IMAP/POP3 sessions of one user; True if doveadm accepted the request."""
-        return self._run("dovecot-mailcow", "doveadm", "kick", check_address(address)).returncode == 0
+        """End open IMAP/POP3 sessions or confirm that no matching sessions exist."""
+        address = check_address(address)
+        result = self._run("dovecot-mailcow", "doveadm", "kick", address)
+        if result.stderr.strip():
+            return False
+        # Dovecot 2.3 uses DOVEADM_EX_NOTFOUND (EX_NOHOST) for an empty kick result.
+        if result.returncode == os.EX_NOHOST:
+            return result.stdout.strip() == "no users kicked"
+        lines = result.stdout.strip().splitlines()
+        return (result.returncode == 0 and bool(lines)
+                and lines[0] == "kicked connections from the following users:"
+                and address in " ".join(lines[1:]).split())
 
 
 def check_inputs(plan, hashes):

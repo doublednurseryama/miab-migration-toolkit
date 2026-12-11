@@ -2,7 +2,7 @@
 
 `lab/mailcow_stack.py`, run by `.github/workflows/mailcow-lab.yml` on a throwaway GitHub Actions runner (Ubuntu 24.04). mailcow 2026-11b at commit 4721f2e, lab host `mail.lab.test`, domain `lab.test`. Every password and API key is random for each run, nothing leaves the runner, and the uploaded report contains no secrets. Synthetic data only.
 
-## Result
+## Historical results
 
 Run 48846462031 (commit 897a731): **37 of 37 checks passed**, with no failed, skipped or retried checks.
 
@@ -16,7 +16,6 @@ Run 48846462031 (commit 897a731): **37 of 37 checks passed**, with no failed, sk
 | P6 | `miabmig gate-status` reports the account as a release candidate. `miabmig access-restore --execute` restores the flags with exact read-back. The old password is refused, and the new one works on IMAP, POP3, SMTP and DAV. |
 | P3 (hash import) | `miabmig hash-import` (run 48854544016, 45/45): a plan whose gate state differs from the target is refused as a whole and writes nothing; preflight only by default; import with compare-and-swap, read-back and cache flush; re-run reports `already_imported`; `passwd_update` untouched; a password changed between preflight and write is not overwritten; receipts 0600 without hashes. |
 | P7 | An encrypted backup made with MIAB's exact Duplicity arguments → `miabmig restore-stage` → `doveadm backup -R` inside mailcow's Dovecot into a never-used mailbox → message-for-message match (5 messages) → the stored files carry mail_crypt's `CRYPTED` header. |
-
 | P8 | Credential lifecycle (run 48857004856, 70/70): a UI change stores `{BLF-CRYPT}` (`MAILCOW_PASS_SCHEME`), while a preserved `{SHA512-CRYPT}` hash is unchanged after many logins. A pre-hashed API password (`edit/mailbox`) is stored verbatim and logs in. `hash-import --rollback` restores the source hash and gate; **without a cache flush the rolled-back password still logged in** (measured), after flush and `doveadm kick` it is refused on IMAP, POP3, SMTP and DAV and an open IMAP session ends; the source password is refused because the gate is back; `gate-status --changed-after <rollback>` reports `pending_change`; re-run idempotent. A rollback interrupted before its second write recorded `interrupted`, flushed the first write and left its marker; the next run flushed first, reported `previous_run_interrupted` and finished (`already_rolled_back` 1, `rolled_back_verified` 1). Receipts without secrets. |
 
 ## Failed runs (kept as evidence)
@@ -29,6 +28,7 @@ Run 48846462031 (commit 897a731): **37 of 37 checks passed**, with no failed, sk
 | 48844887560 | 31/35 | The first SMTP connection closed before AUTH; DAV answered 403 to valid logins. Lab: wait for the mail service greetings. |
 | 48856351186 | 16/17 | Stopped in P3: the lab's concurrency helper overrode `swap()` without the new `regate` argument (lab defect; fixed in 1936dcb). |
 | 48845801751 | 34/35 | DAV still answered 403 to valid logins (401 when gated): nginx's `sogo-auth.php` accepted the login, but SOGo did not know the domain. SOGo builds its per-domain user sources only at container start (`bootstrap-sogo.sh`), and `add/domain` restarts it only with `restart_sogo`. |
+| 48876309304 | 69/70 | The new recovery check treated Dovecot's explicit empty session result as a kick failure. The correction accepts only the documented empty result with a clean diagnostic stream and retains recovery on other kick failures. |
 
 **Operational requirement:** create every domain with `restart_sogo=1` (or restart `sogo-mailcow` afterwards). mailcow's API description says "SOGo sees the new domain only after a restart", and the default is 0. Without it, DAV and ActiveSync for that domain fail with 403 even for correct passwords. The planner now sets `restart_sogo: 1` on every `create_domain`.
 
