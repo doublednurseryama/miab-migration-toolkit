@@ -53,6 +53,10 @@ The credential review branch binds SQL and Dovecot operations to the local Docke
 
 Run 48877328970 at `8e19703` passed 70/70 on the hardened code, including interrupted rollback recovery and the empty-session kick outcome.
 
+## Consolidated acceptance
+
+Run [48887537595](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/48887537595) at `915d8fa` passed 198/198 with zero failures or skips. It combined P1–P13 with durable credential recovery, verified ManageSieve STARTTLS, stricter ActiveSync capability checks and the SOGo web assertions. P13 interrupted the initial copy at 74 of 1,500 synthetic messages and verified recovery, including transport downtime and restart. The separately hosted Dovecot/Duplicity/OpenSSH job passed 13/13 on the same revision.
+
 ## Not covered by this lab
 
 - ActiveSync device synchronization and app-password migration.

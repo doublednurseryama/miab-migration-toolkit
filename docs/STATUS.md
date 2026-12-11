@@ -1,10 +1,15 @@
 # Current status — consolidated acceptance candidate
 
-Integration base is GitHub main at `46c620d678278e86f4e8968c015eb7451d9f4a48`, including PRs #16–#23 and their original implementation commits. Main's exact synthetic CI run 48886754851 succeeded. The prior hosted P13 rehearsal ran 196/196 at the task branch revision documented in MAILCOW-LAB.md. Historical synthetic mailcow runs covered guarded hash import (45/45) and rollback, cache behavior, hash rewrite and interruption (70/70). See [MAILCOW-LAB.md](MAILCOW-LAB.md).
+Integration base is GitHub main at `46c620d678278e86f4e8968c015eb7451d9f4a48`, including PRs #16–#23 and their original implementation commits. Main's exact synthetic CI run 48886754851 succeeded. The prior hosted P13 rehearsal ran 196/196 at `fb01f8372268ec84d84266899b033f4844a2a751`. Historical synthetic mailcow runs covered guarded hash import (45/45) and rollback, cache behavior, hash rewrite and interruption (70/70). See [MAILCOW-LAB.md](MAILCOW-LAB.md).
 
 The credential hardening branch addresses MIAB-001 through MIAB-008. It adds durable, binding-scoped write recovery, synthetic Docker identity checks, gate validation before idempotent success, rollback CAS protection for gate attributes, session revocation tracking, UTC timestamp comparison, owner-only receipt storage, and corrected lab coverage statements. This candidate combines the credential protections with the current main rehearsal, webmail redirect policy, protocol lifecycle, alias routing, send-as drift and SSH push/pull coverage. The independent offline alias and message export corrections and isolated OpenSSH tests are included.
 
-Local acceptance used Python 3.13.5 on Linux x86_64 and `TMPDIR=/dev/shm python3 -m unittest discover -s tests -v`. The synthesized Dovecot, Duplicity and OpenSSH tests are opt-in on the local host and run in hosted CI.
+Acceptance ran on executable revision `915d8fab94b82d7f6b09e5c637b376dbf5b24581`.
+
+- Local Python 3.13.5 on Linux x86_64, `TMPDIR=/dev/shm python3 -m unittest discover -s tests -v`, exit 0. Main baseline passed 163 with 12 opt-in skips. The candidate passed 183 with 13 opt-in skips.
+- [Hosted synthetic CI](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/48887537636) passed on Python 3.10, 3.12, 3.13 and 3.14, including packaging smoke checks. The isolated Dovecot, Duplicity and OpenSSH job passed 13/13 with zero skips.
+- [Hosted mailcow CI](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/48887537595) passed 198/198 across P1–P13 with zero skips. The P13 initial copy was interrupted at 74 of 1,500 messages and resumed. The transport-down check preserved the target and synchronization succeeded after transport recovery. The report ZIP SHA-256 matched GitHub's `e292c16c5cb876a9c50b9aed06f9436c45ecd86de73641388628fa3198de7652`.
+- Original credential hardening evidence remains tied to executable revision `8e19703`, with [70/70 hosted mailcow checks](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/48877328970). The follow-up code is re-tested in the consolidated run above.
 
 | Review finding | Consolidated acceptance check |
 | --- | --- |
@@ -24,7 +29,7 @@ Local acceptance used Python 3.13.5 on Linux x86_64 and `TMPDIR=/dev/shm python3
 - Omitted duplicate branches: `feat/mailcow-lab-run` at `e9b81f1` is an older alternative CI setup, superseded by merged workflows. `feat/receipt-test-determinism` at `313441c` is superseded by the integrated filename-based test fixture. `feat/mailcow-alias-routing-lab` at `2d14038` is superseded by broader P10 alias routing and send-as coverage already on main. These refs and their history remain available.
 - The local `main` is a historical checkout. The candidate was created from the verified remote main, `46c620d`.
 
-Development scope is synthetic. Review the consolidated executable revision and its hosted checks before considering any separately authorized main integration. Production access and migrations remain outside scope. ActiveSync device synchronization, a strict mailcow-side webmail lock, reverse cutover sync and production rehearsal remain open.
+Development scope is synthetic. The next authorized action is independent review of the consolidated candidate and its hosted report. Main integration requires separate authorization. Production access and migrations remain outside scope. ActiveSync device synchronization, a strict mailcow-side webmail lock, reverse cutover sync and production rehearsal remain open.
 
 Living Handoff governance was verified at `a841a9eb2cc6bce688d11ef9ec11fc16c8006978`. Continuity uses provisional Git and local records pending recovery and audit of the canonical journal. Session attribution is OpenAI Codex (GPT-6). Configured reasoning effort was unavailable.
 
