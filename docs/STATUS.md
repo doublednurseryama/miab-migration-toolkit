@@ -45,14 +45,19 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
 
 ## Known gaps
 
-- No apply step, no sync execution, and no live API client beyond read-only `capture`. No Sieve import execution and no Nextcloud migration.
+- Lab-only write commands exist and are guarded to lab host names:
+  - `provision-apply`, `sieve-import` and `inbound-smtp-test`;
+  - reverse-sync templates for rollback.
+
+  They have synthetic lab evidence only, with no live MIAB or mailcow evidence.
+- No Nextcloud migration: `nextcloud-auth-plan` is a dry-run plan only, and its templates are not lab-verified.
 - Isolated mailcow lab passed 37/37 (CI run 48846462031, docs/MAILCOW-LAB.md): preserved SHA512-CRYPT hashes over IMAP, POP3, SMTP and DAV; six-flag gating; forced change in the UI; `gate-status` and `access-restore`; shared mailbox; and the complete backup-assisted import with mail_crypt. `VERIFIED_IMPORT_SCHEMES` = {SHA512-CRYPT}. Not yet lab-tested: a toolkit hash-import step, rollback, hash rewrite after a change, ManageSieve, EAS, SOGo web login, alias-domain equivalence and the dsync wrapper over SSH.
 - Real MIAB and mailcow versions and environment are not yet discovered: `miabmig discover` is ready but has run only on synthetic trees.
 - Status thresholds (capture window 300 s, skew 900 s, near-quota 90 %) are proposals for review.
 
 ## Next authorized task
 
-1. Done (synthetic lab, PRs #18–#23, drafts awaiting owner merge approval):
+1. Done (synthetic lab, PRs #18–#23, merged to main as 46c620d on 2026-12-11; baseline lab run 48886954310 196/196):
    - ManageSieve, EAS and SOGo web (task 3);
    - native dsync over SSH, push default (task 4);
    - alias and domain-alias migration (task 5);
@@ -60,10 +65,17 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
    - access-control semantics, Account Platform F1–F3 (task 6);
    - complete automated rehearsal with interruption and transport-failure recovery (task 7; docs/MAILCOW-LAB.md P13).
 2. Owner decisions:
-   - merge order #18 → #23;
    - whether a strict webmail lock is needed (mailcow-side change);
    - gate G5 items (credential method per account class, Nextcloud authentication path, rollback plan, backup restore verification).
-3. Still not built: a toolkit apply step (the lab uses a harness), Sieve import execution, Nextcloud migration, and a reverse sync for rollback after cutover.
+3. Owner priorities 1–6 (2026-12-11, synthetic lab; on feature branches):
+   - guarded provisioning executor `provision-apply`;
+   - the P13 rehearsal now runs only toolkit commands;
+   - reverse one-way sync for cutover rollback;
+   - optional Sieve import `sieve-import`;
+   - external inbound SMTP test `inbound-smtp-test`;
+   - Nextcloud authentication-path plan `nextcloud-auth-plan`, with paths `user_external_imap`, `oidc` and `unchanged`. It is a dry run and not lab-verified.
+
+   Still not built: Nextcloud data migration and a central identity provider rollout (separate project).
 4. Read-only `miabmig discover` on the real servers only with explicit approval.
 
 No write operations against real systems before the lab results are reviewed.

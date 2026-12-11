@@ -89,3 +89,23 @@ Compare per-folder message counts, UIDVALIDITY/UIDs (sampled), flags and keyword
 - https://doc.dovecot.org/latest/core/admin/migration.html
 - https://docs.mailcow.email/post_installation/firststeps-sync_jobs_migration/
 - mail-in-a-box `setup/mail-dovecot.sh` (Maildir++ layout, Sieve paths)
+
+## Cutover rollback (reverse one-way sync)
+
+Every account in the sync plan has an optional `rollback` phase (`dsync_reverse_one_way`).
+
+**Commands**
+- Push transport: on the source, `doveadm sync -1 -R -u <account> ssh … doveadm dsync-server -u <account>` through the same mailcow-host forced command.
+- Pull transport: inside dovecot-mailcow, `doveadm sync -1 -u <account> ssh … <source>`.
+
+Profiles without a live SSH path (`staged-maildir`, `backup-restore`) have no rollback phase.
+
+**Guards**
+- Run only after an owner-approved rollback decision.
+- Point MX and clients back to the source first.
+- The sync is one-way, so mailcow is not modified; source-only changes made since cutover are kept.
+
+**Lab evidence (P13)**
+- A message delivered to mailcow after cutover and a flag set there came back to the source.
+- mailcow was unchanged.
+- Source and mailcow then agreed on all 9 messages (0 missing, size, flag or Message-ID mismatches).
