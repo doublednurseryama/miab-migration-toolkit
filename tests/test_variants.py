@@ -173,6 +173,8 @@ class CompatibilityTests(Base):
         p = c["password_hash_import"]
         self.assertEqual((p["status"], p["recognized_prefix"], p["unrecognized"], p["lab_verified"]),
                          ("blocker", 4, 1, 0))
+        self.assertEqual((p["doc_verify_and_sogo"], p["doc_verify_not_sogo"], p["not_documented_or_unknown"]),
+                         (3, 1, 1))
         self.assertEqual(c["mfa"]["status"], "action_required")
         self.assertEqual(c["admin_privileges"]["count"], 1)
         self.assertEqual(c["archived_mailboxes"]["count"], 1)

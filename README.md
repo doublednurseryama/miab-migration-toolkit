@@ -35,6 +35,8 @@ The target snapshot is a private directory of saved mailcow GET responses taken 
 
 `verify_sync.py` compares source and target Maildir metadata after a sync (per-folder counts, flags, UIDVALIDITY, subscriptions; never byte sizes, because mailcow encrypts mail at rest). It exits 0 only for `consistent_metadata`, which still does not prove message content integrity.
 
+Credential handling is research only: see [docs/CREDENTIALS.md](docs/CREDENTIALS.md).
+
 Each compatibility check reports one of `ok`, `info`, `action_required`, `decision_required`, `unknown` or `blocker`. `migration_ready` is always `false`; a recognized password-hash prefix is never treated as import readiness.
 
 An open-source toolkit for administrators migrating from Mail-in-a-Box (MIAB) to mailcow, with optional Nextcloud migration support. License: MIT for original code; third-party software retains its own licenses.
