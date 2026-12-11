@@ -97,6 +97,17 @@ def web_csrf(html):
     return match.group(1) if match else ""
 
 
+def sogo_login_form(html, user, password):
+    # The pinned mailcow template renders the initial public login without a CSRF token.
+    if 'name="login_user"' not in html or 'name="pass_user"' not in html:
+        raise ValueError("mailcow login form missing")
+    form = {"login_user": user, "pass_user": password}
+    csrf = web_csrf(html)
+    if csrf:
+        form["csrf_token"] = csrf
+    return urllib.parse.urlencode(form).encode()
+
+
 def sogo_web_result(user, status, url, content_type, hops):
     if ("/sogo-auth.php", "/") in hops:
         return "refused", "mailcow declined the SSO handoff"
@@ -105,7 +116,9 @@ def sogo_web_result(user, status, url, content_type, hops):
     if (("/sogo-auth.php", "/SOGo/so/") in hops and status == 200 and content_type == "text/html"
             and view in ("Mail", "Calendar", "Contacts")):
         return "ok", "authenticated SOGo module loaded"
-    return "error", "unexpected SOGo web response"
+    module_url = path.startswith("/SOGo/so/")
+    handoff = ("/sogo-auth.php", "/SOGo/so/") in hops
+    return "error", f"unexpected SOGo web response: HTTP {status}, handoff={handoff}, module_url={module_url}"
 FETCH_FIELDS = "mailbox uid guid size.virtual flags hdr.message-id"
 
 
@@ -476,10 +489,7 @@ class Lab:
                                                  urllib.request.HTTPSHandler(context=self.tls()))
             root = f"https://{HOST}/"
             with opener.open(root, timeout=20) as response:
-                csrf = web_csrf(response.read(1024 * 1024).decode("utf-8", "replace"))
-            if not csrf:
-                return "error", "mailcow login token missing"
-            data = urllib.parse.urlencode({"login_user": user, "pass_user": password, "csrf_token": csrf}).encode()
+                data = sogo_login_form(response.read(1024 * 1024).decode("utf-8", "replace"), user, password)
             with opener.open(root, data=data, timeout=20) as response:
                 if response.status != 200:
                     return "error", "unexpected mailcow login response"

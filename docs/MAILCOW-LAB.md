@@ -29,6 +29,7 @@ Run 48846462031 (commit 897a731): **37 of 37 checks passed**, with no failed, sk
 | 48856351186 | 16/17 | Stopped in P3: the lab's concurrency helper overrode `swap()` without the new `regate` argument (lab defect; fixed in 1936dcb). |
 | 48845801751 | 34/35 | DAV still answered 403 to valid logins (401 when gated): nginx's `sogo-auth.php` accepted the login, but SOGo did not know the domain. SOGo builds its per-domain user sources only at container start (`bootstrap-sogo.sh`), and `add/domain` restarts it only with `restart_sogo`. |
 | 48876309304 | 69/70 | The new recovery check treated Dovecot's explicit empty session result as a kick failure. The correction accepts only the documented empty result with a clean diagnostic stream and retains recovery on other kick failures. |
+| 48879505254 | 70/77 | The SOGo probe incorrectly required a CSRF token on the pinned mailcow public login form. The retry recognizes the form fields and carries a token when one is present. |
 
 **Operational requirement:** create every domain with `restart_sogo=1` (or restart `sogo-mailcow` afterwards). mailcow's API description says "SOGo sees the new domain only after a restart", and the default is 0. Without it, DAV and ActiveSync for that domain fail with 403 even for correct passwords. The planner now sets `restart_sogo: 1` on every `create_domain`.
 

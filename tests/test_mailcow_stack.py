@@ -3,14 +3,22 @@ from pathlib import Path
 import tempfile
 import unittest
 from urllib.request import Request
+from urllib.parse import parse_qs
 
 from hash_import import HASH_PATTERNS
-from lab.mailcow_stack import HOST, Lab, LabWebRedirect, sogo_web_result
+from lab.mailcow_stack import HOST, Lab, LabWebRedirect, sogo_login_form, sogo_web_result
 
 HASH_RE = HASH_PATTERNS["SHA512-CRYPT"]
 
 
 class HarnessTests(unittest.TestCase):
+    def test_sogo_login_form_supports_the_pinned_public_template(self):
+        form = '<form><input name="login_user"><input name="pass_user"></form>'
+        fields = parse_qs(sogo_login_form(form, "account@example.invalid", "synthetic").decode())
+        self.assertEqual(fields, {"login_user": ["account@example.invalid"], "pass_user": ["synthetic"]})
+        with self.assertRaises(ValueError):
+            sogo_login_form("<h1>maintenance</h1>", "account@example.invalid", "synthetic")
+
     def test_sogo_success_requires_authenticated_module_for_expected_user(self):
         user = "account@example.invalid"
         root = f"https://{HOST}"
