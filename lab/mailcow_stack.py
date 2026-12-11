@@ -29,6 +29,14 @@ mail.lab.test (127.0.0.1 via /etc/hosts), then proves end to end:
       with `doveadm backup -R` into the never-used mailbox, and compared
       message by message (`message_verify`); stored files are checked to be
       mail_crypt-encrypted
+  P8  credential lifecycle: a UI change rewrites the hash with
+      MAILCOW_PASS_SCHEME while a preserved hash is never re-hashed on login;
+      a pre-hashed API password is stored verbatim and logs in; rollback
+      (`hash-import --rollback`) restores the source hash and gate; without
+      a flush the auth cache keeps the rolled-back password working, after
+      flush + kick it is refused everywhere and open sessions end;
+      gate-status (changed-after = rollback time) is pending again; an
+      interrupted rollback is recorded and flushed, and the next run resumes
 
 Every password is random per run and never printed. The report (JSON) has
 results only. Needs root (Docker), git, Duplicity and GnuPG. Never point it
@@ -83,12 +91,14 @@ class Lab:
         self.mc = self.work / "mailcow"
         self.report = report
         self.api_key = "lab-" + secrets.token_hex(24)
-        self.pw = {name: secrets.token_urlsafe(18) for name in ("gated", "open", "temp", "new", "wrong")}
+        self.pw = {name: secrets.token_urlsafe(18)
+                   for name in ("gated", "open", "temp", "new", "wrong", "api_hash", "later_g", "later_o")}
+        self.src_hash = {}
         self.ca = None
 
     # ---- helpers -------------------------------------------------------
     def secrets(self):
-        values = [self.api_key, *self.pw.values()]
+        values = [self.api_key, *self.pw.values(), *getattr(self, "src_hash", {}).values()]
         conf = self.mc / "mailcow.conf"
         if conf.exists():
             values += re.findall(r"^(?:DBPASS|DBROOT|REDISPASS)=(.+)$", conf.read_text(), re.M)
@@ -271,8 +281,10 @@ class Lab:
         db = work / "users.sqlite"
         with sqlite3.connect(db) as c:  # the MIAB users table columns hash_import reads
             c.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, password TEXT)")
+            for local in ("gated", "open", "import"):
+                self.src_hash[local] = self.miab_hash(self.pw[local])
             c.executemany("INSERT INTO users(email, password) VALUES (?, ?)",
-                          [(f"{local}@{DOMAIN}", self.miab_hash(self.pw[local])) for local in ("gated", "open", "import")])
+                          [(f"{local}@{DOMAIN}", self.src_hash[local]) for local in ("gated", "open", "import")])
         c.close()
         os.chmod(db, 0o600)
         gated = dict({p: 0 for p in GATED_PROTOCOLS}, force_pw_update=1)
@@ -308,7 +320,9 @@ class Lab:
         r = run(good)
         self.check("P3", "preflight_only_by_default", r["result_counts"] == {"would_import": 2},
                    counts=r["result_counts"])
+        self.hash_db, self.gated_params = db, gated
         r = run(good, execute=True)
+        self.imported_at = hash_import.ComposeTarget(self.mc).sql("SELECT NOW();\n")[0]
         self.check("P3", "imported_verified_and_flushed", r["result_counts"] == {"imported_verified": 2}
                    and r["cache_flushed"], counts=r["result_counts"])
         r = run(good, execute=True)
@@ -318,9 +332,9 @@ class Lab:
 
         class UserChangesFirst(hash_import.ComposeTarget):
             """Simulates a password change between preflight and write: the real CAS must not overwrite it."""
-            def swap(inner, address, value, fingerprint, expect):
+            def swap(inner, address, *args, **kwargs):
                 inner.sql(f"UPDATE mailbox SET password='{{BLF-CRYPT}}changed-by-user' WHERE username='{address}';\n")
-                return super().swap(address, value, fingerprint, expect)
+                return super().swap(address, *args, **kwargs)
         single = self.private_json(work / "plan-import.json", {"actions": [action("import", {"force_pw_update": 0})]})
         r = run(single, execute=True, target=UserChangesFirst(self.mc))
         rows = hash_import.ComposeTarget(self.mc).sql(
@@ -474,7 +488,8 @@ class Lab:
         plan = {"actions": [{"op": "create_mailbox", "object": f"gated@{DOMAIN}",
                              "params": dict({p: 0 for p in GATED_PROTOCOLS},
                                             protocol_gate="enable_after_confirmed_password_change")}]}
-        summary, details = credential_gate.evaluate(plan, json.loads((cap / "mailbox_all.json").read_text()))
+        summary, details = credential_gate.evaluate(plan, json.loads((cap / "mailbox_all.json").read_text()),
+                                                    changed_after=self.imported_at)
         self.check("P6", "gate_status_release_candidate", summary["state_counts"] == {"release_candidate": 1})
         proposals = [(d["object"], list(d["proposed_action"]["params"])) for d in details if "proposed_action" in d]
         result = access_restore.run(self.api(), proposals, tmp / "receipts", execute=True)
@@ -542,11 +557,141 @@ class Lab:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+class _NoFlush(hash_import.ComposeTarget):
+    """Rollback without the cache flush and kick, to measure what the flush prevents."""
+    def flush(self):
+        pass
+
+    def kick(self, address):
+        return False
+
+
+class _StopBeforeSecond(hash_import.ComposeTarget):
+    """Interrupts a real run (as Ctrl-C would) before the second write."""
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.swaps = 0
+
+    def swap(self, *a, **k):
+        self.swaps += 1
+        if self.swaps == 2:
+            raise KeyboardInterrupt
+        return super().swap(*a, **k)
+
+
+def _p8(lab):
+    """P8 rollback, cache invalidation, hash conversion, pre-hashed API, interruption recovery."""
+    t = hash_import.ComposeTarget(lab.mc)
+    g, o, i = (f"{x}@{DOMAIN}" for x in ("gated", "open", "import"))
+
+    def prefix(address):
+        rows = t.sql(f"SELECT SUBSTRING_INDEX(password,'}}',1) FROM mailbox WHERE username='{address}';\n")
+        return (rows[0] + "}") if rows else None
+
+    def stored_equals(address, value):
+        return t.sql(f"SELECT password='{hash_import.check_hash(value)}' FROM mailbox "
+                     f"WHERE username='{address}';\n") == ["1"]
+
+    conf = (lab.mc / "mailcow.conf").read_text()
+    found = re.search(r"^MAILCOW_PASS_SCHEME=(.+)$", conf, re.M)
+    scheme = found.group(1).strip() if found else "BLF-CRYPT"
+    lab.check("P8", "ui_change_rewrites_hash_with_pass_scheme", prefix(g) == "{" + scheme + "}",
+              scheme=scheme, stored_prefix=prefix(g))
+    lab.check("P8", "preserved_hash_not_rehashed_after_logins", stored_equals(o, lab.src_hash["open"]))
+
+    # Pre-hashed API password (a separate selectable method): hash_password() passes prefixed values through.
+    value = lab.miab_hash(lab.pw["api_hash"])
+    r = lab.post("/api/v1/edit/mailbox", {"items": [i], "attr": {"password": value, "password2": value}})
+    ok = isinstance(r, list) and all(isinstance(e, dict) and e.get("type") == "success" for e in r)
+    t.flush()
+    lab.check("P8", "api_prehashed_password_stored_verbatim", ok and stored_equals(i, value))
+    lab.expect("P8", "api_prehashed_password_logs_in", lab.imap, i, lab.pw["api_hash"], "ok")
+
+    # Rollback after the user changed the password and was released (end of P6).
+    work = lab.work / "hash-import"
+    plan_g = lab.private_json(work / "plan-rollback-gated.json", {"actions": [
+        {"op": "create_mailbox", "object": g, "status": "proposed",
+         "params": dict(lab.gated_params, credential="preserve_source_hash")}]})
+    receipts = work / "receipts-rollback"
+
+    def run(plan_file, target, execute=True):
+        plan = hash_import.load_plan(plan_file)
+        return hash_import.run(target, plan, hash_import.load_source_hashes(lab.hash_db, set(plan)),
+                               receipts, execute, mode="rollback")
+    lab.expect("P8", "before_rollback_new_password_works", lab.imap, g, lab.pw["new"], "ok")  # warms the cache
+    held = imaplib.IMAP4("127.0.0.1", 143, timeout=20)
+    held.starttls(ssl_context=lab._loose())
+    held.login(g, lab.pw["new"])
+    r = run(plan_g, _NoFlush(lab.mc))
+    lab.check("P8", "rollback_verified", r["result_counts"] == {"rolled_back_verified": 1}, counts=r["result_counts"])
+    lab.expect("P8", "auth_cache_masks_rollback_without_flush", lab.imap, g, lab.pw["new"], "ok")
+    t.flush()
+    lab.check("P8", "kick_accepted", t.kick(g))
+    time.sleep(3)
+    try:
+        held.noop()
+        alive = True
+    except (imaplib.IMAP4.abort, imaplib.IMAP4.error, OSError):
+        alive = False
+    lab.check("P8", "open_session_ended_by_kick", not alive)
+    for proto, fn in (("imap", lab.imap), ("pop3", lab.pop3), ("smtp", lab.smtp), ("dav", lab.dav)):
+        lab.expect("P8", f"after_flush_new_password_refused_{proto}", fn, g, lab.pw["new"], "refused")
+    lab.expect("P8", "source_password_gated_again_imap", lab.imap, g, lab.pw["gated"], "refused")
+    state, _ = lab.api().mailbox(g)
+    lab.check("P8", "forced_change_and_gate_restored", state["force_pw_update"] == "1"
+              and all(state[p] == "0" for p in GATED_PROTOCOLS))
+    rolled_at = t.sql("SELECT NOW();\n")[0]
+    cap = lab.work / "cap-after-rollback"
+    capture_target.capture(f"https://{HOST}", lab.api_key, cap,
+                           opener=lambda req, timeout: urllib.request.urlopen(req, timeout=timeout,
+                                                                              context=lab.tls()))
+    summary, _ = credential_gate.evaluate(
+        {"actions": [{"op": "create_mailbox", "object": g, "params": dict(
+            {p: 0 for p in GATED_PROTOCOLS}, protocol_gate="enable_after_confirmed_password_change")}]},
+        json.loads((cap / "mailbox_all.json").read_text()), changed_after=rolled_at)
+    lab.check("P8", "gate_status_pending_after_rollback", summary["state_counts"] == {"pending_change": 1})
+    r = run(plan_g, t)
+    lab.check("P8", "rollback_rerun_idempotent", r["result_counts"] == {"already_rolled_back": 1})
+
+    # Interruption recovery: both accounts changed again, rollback interrupted before the second write.
+    for address, key in ((g, "later_g"), (o, "later_o")):
+        lab.post("/api/v1/edit/mailbox", {"items": [address],
+                                          "attr": {"password": lab.pw[key], "password2": lab.pw[key]}})
+    plan_both = lab.private_json(work / "plan-rollback-both.json", {"actions": [
+        {"op": "create_mailbox", "object": g, "status": "proposed",
+         "params": dict(lab.gated_params, credential="preserve_source_hash")},
+        {"op": "create_mailbox", "object": o, "status": "proposed",
+         "params": {"force_pw_update": 0, "credential": "preserve_source_hash"}}]})
+    t.flush()
+    lab.expect("P8", "later_password_works_before_interrupted_run", lab.imap, o, lab.pw["later_o"], "ok")
+    try:
+        run(plan_both, _StopBeforeSecond(lab.mc))
+        interrupted = False
+    except KeyboardInterrupt:
+        interrupted = True
+    last = sorted(receipts.glob("hash-rollback-*.json"), key=lambda f: f.stat().st_mtime_ns)[-1]
+    rec = json.loads(last.read_text())
+    lab.check("P8", "interrupted_run_recorded_and_flushed", interrupted and rec["interrupted"]
+              and rec["cache_flushed"] and (receipts / hash_import.MARKER).exists(), counts=rec["result_counts"])
+    lab.expect("P8", "interrupted_written_account_refuses_later_password", lab.imap, g, lab.pw["later_g"],
+               "refused")
+    lab.expect("P8", "interrupted_unwritten_account_unchanged", lab.imap, o, lab.pw["later_o"], "ok")
+    r = run(plan_both, t)
+    lab.check("P8", "resume_after_interruption", r["previous_run_interrupted"] and r["recovery_flush"]
+              and r["result_counts"] == {"already_rolled_back": 1, "rolled_back_verified": 1}
+              and not (receipts / hash_import.MARKER).exists(), counts=r["result_counts"])
+    lab.expect("P8", "resumed_account_source_password_works", lab.imap, o, lab.pw["open"], "ok")
+    lab.expect("P8", "resumed_account_later_password_refused", lab.imap, o, lab.pw["later_o"], "refused")
+    leaked = any(v in f.read_text() for f in receipts.glob("hash-rollback-*.json")
+                 for v in (*lab.src_hash.values(), *lab.pw.values()))
+    lab.check("P8", "rollback_receipts_without_secrets", not leaked)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--workdir", required=True, type=Path)
     parser.add_argument("--report", required=True, type=Path)
-    parser.add_argument("--phases", default="1234567")
+    parser.add_argument("--phases", default="12345678")
     args = parser.parse_args(argv)
     if os.geteuid() != 0:
         print("Run as root on a disposable runner or VM.", file=sys.stderr)
@@ -554,7 +699,8 @@ def main(argv=None):
     report = {"schema_version": 1, "scope": "mailcow-integration-lab", "mailcow_commit": MAILCOW_COMMIT}
     lab = Lab(args.workdir, report)
     steps = {"1": lab.up, "2": lab.provision, "3": lab.preserve_hashes, "4": lab.login_matrix,
-             "5": lab.forced_change, "6": lab.release, "7": lab.backup_import}
+             "5": lab.forced_change, "6": lab.release, "7": lab.backup_import,
+             "8": lambda: _p8(lab)}
     try:
         for p in args.phases:
             if steps[p]() is False and p == "1":

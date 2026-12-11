@@ -39,7 +39,7 @@ CAPTURE = [
 
 class CredentialGateTests(unittest.TestCase):
     def test_states(self):
-        summary, details = credential_gate.evaluate(PLAN, CAPTURE)
+        summary, details = credential_gate.evaluate(PLAN, CAPTURE, changed_after="2026-12-12T00:00:00")
         states = {d["object"].split("@")[0]: d["state"] for d in details}
         self.assertEqual(states, {"alpha": "pending_change", "bravo": "release_candidate", "charlie": "released",
                                   "delta": "partially_released", "echo": "needs_review", "sales": "needs_review",
@@ -55,15 +55,29 @@ class CredentialGateTests(unittest.TestCase):
     def test_unknown_values_need_review(self):
         odd = [mbox("bravo@one.invalid", force_pw_update="0", passwd_update="2026-12-12 09:00:00",
                     **dict(ALL0, eas_access="true"))]
-        _, details = credential_gate.evaluate(PLAN, odd)
+        _, details = credential_gate.evaluate(PLAN, odd, changed_after="2026-12-12T00:00:00")
         self.assertEqual([d["state"] for d in details if d["object"].startswith("bravo")], ["needs_review"])
-        _, details = credential_gate.evaluate(PLAN, [mbox("bravo@one.invalid", **ALL0)])
+        _, details = credential_gate.evaluate(PLAN, [mbox("bravo@one.invalid", **ALL0)], changed_after="2026-12-12T00:00:00")
         self.assertEqual([d["state"] for d in details if d["object"].startswith("bravo")], ["needs_review"])
 
     def test_changed_after(self):
         summary, _ = credential_gate.evaluate(PLAN, CAPTURE, changed_after="2026-12-13T00:00:00")
         self.assertEqual(summary["state_counts"].get("release_candidate"), None)
         self.assertEqual(summary["state_counts"]["needs_review"], 5)
+
+    def test_threshold_required_and_creation_epoch_is_not_a_change(self):
+        with self.assertRaises(ValueError):
+            credential_gate.evaluate(PLAN, CAPTURE, None)
+        with self.assertRaises(ValueError):
+            credential_gate.evaluate(PLAN, CAPTURE, "yesterday")
+        # mailcow writes passwd_update=time() at creation; an admin clearing force_pw_update must not
+        # make that creation time look like the user's change.
+        created = [mbox("bravo@one.invalid", force_pw_update="0", passwd_update=1796000000, **ALL0)]
+        _, details = credential_gate.evaluate(PLAN, created, "2026-12-12T00:00:00")
+        self.assertEqual([d["state"] for d in details if d["object"].startswith("bravo")], ["needs_review"])
+        later = [mbox("bravo@one.invalid", force_pw_update="0", passwd_update=1796000000, **ALL0)]
+        _, details = credential_gate.evaluate(PLAN, later, "2026-11-01T00:00:00")
+        self.assertEqual([d["state"] for d in details if d["object"].startswith("bravo")], ["release_candidate"])
 
     def test_cli_private_output(self):
         d = Path(tempfile.mkdtemp())
@@ -72,12 +86,13 @@ class CredentialGateTests(unittest.TestCase):
         (d / "api" / "mailbox_all.json").write_text(json.dumps(CAPTURE))
         (d / "plan.json").write_text(json.dumps(PLAN))
         out = d / "gate.json"
-        args = ["gate-status", "--plan", str(d / "plan.json"), "--api-dir", str(d / "api"), "--out", str(out)]
+        args = ["gate-status", "--plan", str(d / "plan.json"), "--api-dir", str(d / "api"), "--out", str(out),
+                "--changed-after", "2026-12-12T00:00:00"]
         self.assertEqual(miabmig.main(args), 0)
         self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o600)
         self.assertEqual(miabmig.main(args), 3)  # never overwrite
         (d / "api" / "mailbox_all.json").write_text('{"not": "a list"}')
-        self.assertEqual(credential_gate.main(args[1:-2]), 2)
+        self.assertEqual(credential_gate.main(args[1:5] + args[7:]), 2)  # without --out
 
 
 if __name__ == "__main__":

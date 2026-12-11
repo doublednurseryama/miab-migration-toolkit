@@ -36,18 +36,25 @@ class FakeTarget:
                     "imported": r["password"] == hashes[a], "attributes": dict(r["attributes"])}
                 for a, r in self.rows.items() if a in addresses}
 
-    def swap(self, address, value, fingerprint, expect):
+    def swap(self, address, value, fingerprint, expect, regate=False):
         if self.before_swap:
             self.before_swap(address)
         r = self.rows[address]
         ok = (r["authsource"] == "mailcow" and fp(r["password"]) == fingerprint
-              and all(r["attributes"].get(k) == v for k, v in expect.items()))
+              and (regate or all(r["attributes"].get(k) == v for k, v in expect.items())))
         if ok:
             r["password"] = value
-        return (1 if ok else 0), (1 if r["password"] == value else 0)
+            if regate:
+                r["attributes"].update(expect)
+        matches = r["password"] == value and all(r["attributes"].get(k) == v for k, v in expect.items())
+        return (1 if ok else 0), (1 if matches else 0)
 
     def flush(self):
         self.flushed += 1
+
+    def kick(self, address):
+        self.kicked = getattr(self, "kicked", []) + [address]
+        return True
 
 
 def row(attrs=GATED, password="{BLF-CRYPT}$2y$random-from-api", authsource="mailcow"):
@@ -71,12 +78,13 @@ class HashImportTests(unittest.TestCase):
         return FakeTarget(rows)
 
     def receipt(self):
-        files = sorted(self.receipts.glob("hash-import-*.json"))
-        self.assertEqual(stat.S_IMODE(files[-1].stat().st_mode), 0o600)
-        text = files[-1].read_text()
-        for secret in (H1, H2, SALT, fp("{BLF-CRYPT}$2y$random-from-api")):
-            self.assertNotIn(secret, text)
-        return json.loads(text)
+        files = sorted(self.receipts.glob("hash-*.json"), key=lambda f: f.stat().st_mtime_ns)
+        for f in files:  # every receipt, import and rollback: private and free of secrets
+            self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
+            text = f.read_text()
+            for secret in (H1, H2, SALT, fp("{BLF-CRYPT}$2y$random-from-api")):
+                self.assertNotIn(secret, text)
+        return json.loads(files[-1].read_text())
 
     def test_strict_hash_patterns(self):
         self.assertEqual(hi.check_hash(H1), H1)
@@ -170,6 +178,77 @@ class HashImportTests(unittest.TestCase):
                    now=__import__("datetime").datetime(2030, 1, 1))
         self.assertEqual(len(list(self.receipts.glob("hash-import-20300101T000000Z*.json"))), 3)
 
+    def test_rollback_restores_hash_regates_flushes_and_kicks(self):
+        released = {"force_pw_update": "0", **{p: "1" for p in hi.GATED_PROTOCOLS}}
+        t = self.target(**{"alpha@one.invalid": row(released, password="{BLF-CRYPT}$2y$user-changed")})
+        with self.assertRaises(hi.ImportRefused):
+            hi.run(t, self.plan, self.hashes, self.receipts, mode="sideways")
+        dry = hi.run(t, self.plan, self.hashes, self.receipts, mode="rollback")
+        self.assertEqual(dry["result_counts"], {"would_roll_back": 2})
+        self.assertEqual(t.rows["alpha@one.invalid"]["password"], "{BLF-CRYPT}$2y$user-changed")
+        out = hi.run(t, self.plan, self.hashes, self.receipts, execute=True, mode="rollback")
+        self.assertEqual(out["result_counts"], {"rolled_back_verified": 2})
+        self.assertEqual(t.rows["alpha@one.invalid"]["password"], H1)
+        self.assertEqual(t.rows["alpha@one.invalid"]["attributes"], GATED)  # forced change and gate again
+        self.assertEqual((t.flushed, out["kicked"], sorted(t.kicked)), (1, 2, sorted(self.plan)))
+        again = hi.run(t, self.plan, self.hashes, self.receipts, execute=True, mode="rollback")
+        self.assertEqual(again["result_counts"], {"already_rolled_back": 2})
+        self.assertEqual(t.flushed, 1)
+        self.assertTrue(sorted(self.receipts.glob("hash-rollback-*.json")))
+        self.receipt()
+
+    def test_rollback_never_overwrites_a_concurrent_change(self):
+        t = self.target()
+        t.before_swap = lambda a: t.rows[a].update(password="{BLF-CRYPT}$2y$newer")
+        out = hi.run(t, self.plan, self.hashes, self.receipts, execute=True, mode="rollback")
+        self.assertEqual(out["result_counts"], {"changed_concurrently": 1})
+        self.assertEqual(t.rows["alpha@one.invalid"]["password"], "{BLF-CRYPT}$2y$newer")
+
+    def test_interrupted_run_flushes_writes_receipt_and_resumes(self):
+        t = self.target()
+        calls = []
+
+        def stop_on_second(address):
+            calls.append(address)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+        t.before_swap = stop_on_second
+        with self.assertRaises(KeyboardInterrupt):
+            hi.run(t, self.plan, self.hashes, self.receipts, execute=True)
+        self.assertEqual(t.flushed, 1)  # the first write is never left behind a cached success
+        receipt = self.receipt()
+        self.assertTrue(receipt["interrupted"])
+        self.assertTrue(receipt["cache_flushed"])
+        self.assertTrue((self.receipts / hi.MARKER).exists())
+        t.before_swap = None
+        out = hi.run(t, self.plan, self.hashes, self.receipts, execute=True)
+        self.assertTrue(out["previous_run_interrupted"] and out["recovery_flush"])
+        self.assertEqual(out["result_counts"], {"already_imported": 1, "imported_verified": 1})
+        self.assertFalse((self.receipts / hi.MARKER).exists())
+        t.before_swap = lambda a: (_ for _ in ()).throw(hi.Interrupted())
+        t.rows["alpha@one.invalid"]["password"] = "{BLF-CRYPT}$2y$reset"
+        with self.assertRaises(hi.Interrupted):
+            hi.run(t, self.plan, self.hashes, self.receipts, execute=True)
+        self.assertTrue(self.receipt()["interrupted"])
+
+    def test_killed_process_releases_lock_and_next_run_recovers(self):
+        # A process killed with SIGKILL writes no receipt; the kernel releases its lock, and its marker
+        # makes the next executing run flush the auth cache before anything else.
+        self.receipts.mkdir(mode=0o700)
+        code = ("import fcntl,os,signal,sys; d=sys.argv[1]; l=open(d+'/.lock','a'); fcntl.flock(l,fcntl.LOCK_EX);"
+                "open(d+'/.in-progress','w').write('{}'); os.kill(os.getpid(), signal.SIGKILL)")
+        r = subprocess.run([__import__("sys").executable, "-c", code, str(self.receipts)])
+        self.assertEqual(r.returncode, -9)
+        t = self.target()
+        dry = hi.run(t, self.plan, self.hashes, self.receipts)
+        self.assertTrue(dry["previous_run_interrupted"])
+        self.assertFalse(dry["recovery_flush"])  # preflight-only runs write and flush nothing
+        out = hi.run(t, self.plan, self.hashes, self.receipts, execute=True)
+        self.assertTrue(out["recovery_flush"])
+        self.assertEqual(out["result_counts"], {"imported_verified": 2})
+        self.assertEqual(t.flushed, 2)
+        self.assertFalse((self.receipts / hi.MARKER).exists())
+
     def test_lock_and_git_worktree(self):
         self.receipts.mkdir(mode=0o700)
         import fcntl
@@ -206,6 +285,13 @@ class HashImportTests(unittest.TestCase):
     def test_sql_is_parameter_safe(self):
         sql = hi.update_sql("alpha@one.invalid", H1, "0" * 64, GATED)
         self.assertIn("SHA2(password,256)='" + "0" * 64 + "'", sql)
+        self.assertNotIn("JSON_SET", sql)
+        back = hi.update_sql("alpha@one.invalid", H1, "0" * 64, GATED, regate=True)
+        update, _, check = back.partition("SELECT ROW_COUNT();")
+        self.assertIn("JSON_SET(attributes,'$.dav_access','0'", update)
+        self.assertIn(",'$.force_pw_update','1'", update)
+        self.assertNotIn("JSON_EXTRACT", update)  # rollback has no gate precondition
+        self.assertIn("JSON_EXTRACT(attributes,'$.imap_access'))='0'", check)  # but verifies the new gate
         self.assertIn("JSON_EXTRACT(attributes,'$.imap_access'))='0'", sql)
         self.assertNotIn("passwd_update", sql)
         for bad in ("a'b@one.invalid", "a@one.invalid' OR '1'='1", "a\\@one.invalid"):

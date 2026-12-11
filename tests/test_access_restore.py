@@ -158,7 +158,7 @@ class AccessRestoreTests(unittest.TestCase):
             for a in FakeMailcow.boxes]}
         capture = [{"username": a, "active": b["active"], "attributes": b["attributes"]}
                    for a, b in FakeMailcow.boxes.items()]
-        summary, details = credential_gate.evaluate(plan, capture)
+        summary, details = credential_gate.evaluate(plan, capture, changed_after="2026-12-12T00:00:00")
         gate = self.dir / "gate.json"
         gate.write_text(json.dumps({"summary": summary, "details": details}))
         self.assertEqual(len(load_proposals(gate)), 2)
