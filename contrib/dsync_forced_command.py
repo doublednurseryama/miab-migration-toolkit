@@ -67,6 +67,11 @@ def parse_command(original):
     if not original or any(c in original for c in "\n\r;&|`$<>\\\"'(){}*?[]~"):
         raise Denied("command refused")
     tokens = original.split()
+    # Over SSH, Dovecot 2.3 appends "dsync-server" to the remote command, so it arrives as
+    # "doveadm dsync-server -u <account> dsync-server" (mailcow lab run 48864422876). Accept exactly
+    # one such trailing token, then an optional -U, and nothing else.
+    if tokens[-1:] == ["dsync-server"] and len(tokens) > 3:
+        tokens = tokens[:-1]
     if tokens[-1:] == ["-U"]:
         tokens = tokens[:-1]
     if len(tokens) == 3 and tokens[:2] == ["doveadm", "dsync-server"] and tokens[2].startswith("-u"):
