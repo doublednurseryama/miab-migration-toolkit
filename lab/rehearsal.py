@@ -444,6 +444,48 @@ def run(lab, fetch_fields, host, base_domain):
     except smtplib.SMTPException:
         refused = True
     check("send_as_alias_with_permitted_senders_refused_for_destination", refused)
+
+    # Optional Sieve import (`miabmig sieve-import`, opt-in per account) from the MIAB mail/sieve layout.
+    sieve_root = srcroot / "mail" / "sieve"
+    sdir = sieve_root / RDOM / "h1"
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "rules.sieve").write_text('require ["fileinto", "mailbox"];\n'
+                                      'if header :contains "subject" "lab-filter" { fileinto :create "Lab-Filtered"; }\n')
+    (sdir / "vacation.sieve").write_text('require "vacation";\nvacation :days 1 "Away (synthetic)";\n')
+    os.symlink(sdir / "rules.sieve", sieve_root / RDOM / "h1.sieve")
+    sargs = ["sieve-import", "--sieve-root", sieve_root, "--mailcow-dir", lab.mc, "--account", h1,
+             "--receipt-dir", work / "sieve-receipts"]
+
+    def sieve_list():
+        out = lab.dovecot("doveadm", "sieve", "list", "-u", h1, check=False).stdout
+        return [line.split() for line in out.splitlines() if line.strip()]
+
+    rc, out, err = cli(*sargs)
+    check("cli_sieve_import_dry_run_writes_nothing", rc == 0 and out and out["result_counts"] == {"ok": 1}
+          and not any(x[:1] == ["rules"] for x in sieve_list()), rc=rc, stderr=err)
+    rc, out, err = cli(*sargs, "--execute")
+    listed = sieve_list()
+    check("cli_sieve_import_executes", rc == 0 and out and out["result_counts"] == {"ok": 1}
+          and ["rules", "ACTIVE"] in [x[:2] for x in listed] and ["vacation"] in [x[:1] for x in listed],
+          rc=rc, listed=len(listed), stderr=err)
+    rc, out, _ = cli(*sargs, "--execute")
+    receipts = sorted((work / "sieve-receipts").glob("sieve-import-*.json"))
+    last = json.loads(receipts[-1].read_text()) if receipts else {}
+    entry = (last.get("accounts") or [{}])[0]
+    check("cli_sieve_import_rerun_idempotent", rc == 0 and entry.get("active") == "already_active"
+          and all(x["result"] == "already_imported" for x in entry.get("scripts", [{"result": "x"}])))
+    check("sieve_receipts_without_script_content", bool(receipts) and not any(
+        "fileinto :create" in r.read_text() for r in receipts))
+    mid = submit(lab, f"ann@{base_domain}", lab.pw["alias"], [h1], "lab-filter")
+    end, folder = time.time() + 90, None
+    while time.time() < end and folder is None:
+        for line in lab.dovecot("doveadm", "-f", "tab", "fetch", "-u", h1, "mailbox hdr.message-id", "all",
+                                check=False).stdout.splitlines():
+            if mid.strip("<>") in line:
+                folder = line.split("\t")[0]
+        if folder is None:
+            time.sleep(3)
+    check("imported_sieve_rule_files_delivery", folder == "Lab-Filtered", folder=folder)
     shutil.rmtree(srcroot, ignore_errors=True)
 
 
