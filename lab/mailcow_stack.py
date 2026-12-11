@@ -37,6 +37,12 @@ mail.lab.test (127.0.0.1 via /etc/hosts), then proves end to end:
       flush + kick it is refused everywhere and open sessions end;
       gate-status (changed-after = rollback time) is pending again; an
       interrupted rollback is recorded and flushed, and the next run resumes
+  P9  native dsync over SSH from a synthetic MIAB-style source Dovecot: push
+      (source runs doveadm; mailcow host forced command enters
+      dovecot-mailcow) full copy, incremental one-way sync keeping
+      target-only mail, source unchanged; refusals over real SSH; pull from
+      inside dovecot-mailcow (stock image has no SSH client; added in the
+      lab container only)
 
 Every password is random per run and never printed. The report (JSON) has
 results only. Needs root (Docker), git, Duplicity and GnuPG. Never point it
@@ -798,11 +804,210 @@ def _p8(lab):
     lab.check("P8", "rollback_receipts_without_secrets", not leaked)
 
 
+def _p9(lab):
+    """P9 native dsync over SSH between a synthetic MIAB-style source Dovecot and mailcow (push and pull)."""
+    import datetime
+    from lab.dovecot_lab import DovecotLab
+    root = Path("/var/lib/miab-lab-ssh")  # root-owned: sshd StrictModes checks every parent directory
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(mode=0o755)
+    keys = root / "keys"
+    keys.mkdir(mode=0o700)
+    src = DovecotLab(root / "src")
+    push_u, pull_u, other_u = (f"{x}@{DOMAIN}" for x in ("push", "pull", "open"))
+    for u in (push_u, pull_u, other_u):
+        src.add_user(u)
+    src.start()
+
+    def msg(tag):
+        return (f"From: s@synth.invalid\r\nTo: x@{DOMAIN}\r\nSubject: {tag}\r\n"
+                f"Message-ID: <{tag}@synth.invalid>\r\nDate: {email.utils.formatdate(0)}\r\n\r\nbody {tag}\r\n").encode()
+    for u in (push_u, pull_u):
+        for n in (1, 2, 3):
+            src.deliver(u, msg(f"{u.split('@')[0]}-{n}"))
+        src.deliver(u, msg(f"{u.split('@')[0]}-sent"), folder="Sent")
+        src.doveadm("flags", "add", "-u", u, "\\Seen \\Flagged", "mailbox", "INBOX", "uid", "1")
+    src.deliver(other_u, msg("other-1"))
+    for local in ("push", "pull"):
+        r = lab.post("/api/v1/add/mailbox", {"local_part": local, "domain": DOMAIN, "name": f"Lab {local}",
+                                             "quota": "512", "password": lab.pw["temp"],
+                                             "password2": lab.pw["temp"], "active": "1"})
+        lab.check("P9", f"add_mailbox_{local}", isinstance(r, list) and r and r[0].get("type") == "success")
+
+    for name in ("push", "pull"):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"lab-{name}", "-f", str(keys / name)],
+                       check=True)
+    hostkey = root / "ssh_host_ed25519_key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(hostkey)], check=True)
+    net = json.loads(lab.sh("docker", "network", "inspect", "mailcowdockerized_mailcow-network").stdout)[0]
+    ipam = [c for c in net["IPAM"]["Config"] if ":" not in c.get("Subnet", "")][0]
+    subnet = ipam["Subnet"]
+    # mailcow's compose file sets only the subnet; Docker then uses the first host address as gateway
+    # (run 48863598987: no "Gateway" key in the IPAM config).
+    import ipaddress
+    gw = ipam.get("Gateway") or str(next(ipaddress.ip_network(subnet).hosts()))
+    wrapper = Path("/usr/local/sbin/miab-lab-dsync-forced-command")
+    shutil.copy(ROOT / "contrib" / "dsync_forced_command.py", wrapper)
+    os.chmod(wrapper, 0o755)
+    expires = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=2)).isoformat()
+
+    def allowlist(path, accounts, when=expires):
+        path.write_text(json.dumps({"expires": when, "accounts": accounts}))
+        os.chmod(path, 0o600)
+        return path
+    allow_push = allowlist(root / "allow-push.json", [push_u])
+    allow_pull = allowlist(root / "allow-pull.json", [pull_u])
+    py = sys.executable
+    (root / "authorized_keys").write_text(
+        f'restrict,from="127.0.0.1",command="{py} {wrapper} --allowlist {allow_push} --mailcow-dir {lab.mc} '
+        f'--docker {shutil.which("docker")}" {(keys / "push.pub").read_text().strip()}\n'
+        f'restrict,from="{subnet}",command="{py} {wrapper} --allowlist {allow_pull} --doveadm /usr/bin/doveadm '
+        f'--doveadm-config {src.conf}" {(keys / "pull.pub").read_text().strip()}\n')
+    os.chmod(root / "authorized_keys", 0o600)
+    (root / "sshd_config").write_text(f"""Port 2222
+ListenAddress 127.0.0.1
+ListenAddress {gw}
+HostKey {hostkey}
+PidFile {root}/sshd.pid
+AuthorizedKeysFile {root}/authorized_keys
+PermitRootLogin forced-commands-only
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowUsers root
+StrictModes yes
+UsePAM no
+X11Forwarding no
+AllowTcpForwarding no
+LogLevel VERBOSE
+""")
+    Path("/run/sshd").mkdir(exist_ok=True)
+    lab.check("P9", "sshd_config_valid", lab.sh("/usr/sbin/sshd", "-t", "-f", str(root / "sshd_config"),
+                                                 check=False).returncode == 0)
+    lab.sh("/usr/sbin/sshd", "-f", str(root / "sshd_config"))
+    time.sleep(1)
+    host_pub = (root / "ssh_host_ed25519_key.pub").read_text().split()[:2]
+    known = root / "known_hosts"
+    known.write_text("".join(f"[{h}]:2222 {' '.join(host_pub)}\n" for h in ("127.0.0.1", gw)))
+    empty_known = root / "known_hosts_empty"
+    empty_known.write_text("")
+
+    def ssh_opts(key, kh=known):
+        return ["-p", "2222", "-i", str(key), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+                "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={kh}"]
+
+    def push(mode, account, kh=known):
+        args = ["backup"] if mode == "backup" else ["sync", "-1"]
+        return src.doveadm(*args, "-u", account, "ssh", *ssh_opts(keys / "push", kh), "root@127.0.0.1",
+                           "doveadm", "dsync-server", "-u", account, check=False)
+
+    def target_tsv(account):
+        return lab.dovecot("doveadm", "-f", "tab", "fetch", "-u", account, FETCH_FIELDS, "all", check=False).stdout
+
+    def compare(source_tsv, dest_tsv):
+        d = Path(tempfile.mkdtemp(prefix="lab-p9-"))
+        (d / "s").mkdir()
+        (d / "t").mkdir()
+        (d / "s" / "a.tsv").write_text(source_tsv)
+        (d / "t" / "a.tsv").write_text(dest_tsv)
+        summary = message_verify.compare_dirs(d / "s", d / "t")[0]
+        shutil.rmtree(d, ignore_errors=True)
+        return summary
+
+    try:
+        # PUSH (no change to mailcow): initial backup into the never-used mailbox, then one-way sync.
+        r = push("backup", push_u)
+        lab.check("P9", "push_backup_into_never_used_mailbox", r.returncode == 0, rc=r.returncode,
+                  stderr_tail=lab.redact(r.stderr.decode("utf-8", "replace"))[-300:])
+        sm = compare(src.export(push_u), target_tsv(push_u))
+        lab.check("P9", "push_backup_message_level_match", sm["verdict"] == "consistent_messages"
+                  and sm["messages_compared"] == 4, verdict=sm["verdict"], messages=sm["messages_compared"])
+        # Incremental after mailcow has received mail of its own in INBOX: new source mail in INBOX
+        # (its UID is taken on the target) and in Sent (no conflict), plus a flag change.
+        lab.dovecot("doveadm", "save", "-u", push_u, input_text=msg("target-only").decode())
+        src.deliver(push_u, msg("push-4"))
+        src.deliver(push_u, msg("push-sent-2"), folder="Sent")
+        src.doveadm("flags", "add", "-u", push_u, "\\Answered", "mailbox", "INBOX", "uid", "2")
+        before = src.export(push_u)
+        r = push("sync", push_u)
+        lab.check("P9", "push_incremental_one_way_sync", r.returncode == 0, rc=r.returncode)
+        lab.check("P9", "push_source_not_modified", src.export(push_u) == before)
+        dest = target_tsv(push_u)
+        kept = "target-only@synth.invalid" in dest
+        dest_wo = "".join(line + "\n" for line in dest.splitlines() if "target-only@synth.invalid" not in line)
+        sm = compare(before, dest_wo)
+        hard = {k: sm.get(k, 0) for k in ("missing_on_target", "size_mismatch", "flag_mismatch",
+                                          "message_id_mismatch", "uid_changed")}
+        lab.check("P9", "push_incremental_no_loss_or_content_change", kept and sm["messages_compared"] == 6
+                  and not any(v for k, v in hard.items() if k != "uid_changed"), target_only_kept=kept,
+                  messages=sm["messages_compared"], **hard)
+
+        def uid_of(tsv, mid):
+            for line in tsv.splitlines():
+                cols = line.split("\t")
+                if len(cols) >= 6 and mid in cols[5]:
+                    return cols[0], cols[1]
+            return None
+        s_sent, t_sent = uid_of(before, "push-sent-2@"), uid_of(dest, "push-sent-2@")
+        lab.check("P9", "push_incremental_uid_kept_where_no_target_mail", s_sent is not None and s_sent == t_sent)
+        s_in, t_in = uid_of(before, "push-4@"), uid_of(dest, "push-4@")
+        lab.check("P9", "push_incremental_uid_changes_where_target_received_mail",
+                  hard["uid_changed"] == 1 and s_in is not None and t_in is not None and s_in != t_in,
+                  uid_changed=hard["uid_changed"])
+
+        # Refusals over real SSH.
+        other_before = target_tsv(other_u)
+        r = push("sync", other_u)
+        lab.check("P9", "unlisted_account_refused_nothing_copied", r.returncode != 0
+                  and target_tsv(other_u) == other_before, rc=r.returncode)
+        for name, cmd in (("arbitrary_command_refused", ["id"]), ("no_command_refused", [])):
+            r = subprocess.run(["ssh", *ssh_opts(keys / "push"), "root@127.0.0.1", *cmd], capture_output=True,
+                               text=True, timeout=60, stdin=subprocess.DEVNULL)
+            lab.check("P9", name, r.returncode == 1 and "dsync access denied" in r.stderr, rc=r.returncode)
+        r = subprocess.run(["ssh", *ssh_opts(keys / "pull"), "root@127.0.0.1", "doveadm", "dsync-server", "-u",
+                            pull_u], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        lab.check("P9", "key_used_from_wrong_address_refused", r.returncode == 255, rc=r.returncode)
+        r = push("sync", push_u, kh=empty_known)
+        lab.check("P9", "unknown_host_key_refused", r.returncode != 0
+                  and b"Host key verification failed" in r.stderr, rc=r.returncode)
+        allowlist(allow_push, [push_u], when="2020-01-01T00:00:00+00:00")
+        r = push("sync", push_u)
+        lab.check("P9", "expired_allowlist_refused", r.returncode != 0, rc=r.returncode)
+        allowlist(allow_push, [push_u])
+
+        # PULL from inside dovecot-mailcow (needs an SSH client the stock image does not ship).
+        has_ssh = lab.dovecot("sh", "-c", "command -v ssh", check=False).returncode == 0
+        lab.check("P9", "stock_dovecot_image_has_no_ssh_client", not has_ssh)
+        r = lab.dovecot("apk", "add", "--no-cache", "-q", "openssh-client", check=False)
+        lab.check("P9", "lab_only_ssh_client_added_to_container", r.returncode == 0)
+        lab.compose("cp", str(keys / "pull"), "dovecot-mailcow:/tmp/lab-pull-key")
+        lab.compose("cp", str(known), "dovecot-mailcow:/tmp/lab-known-hosts")
+        lab.dovecot("chmod", "600", "/tmp/lab-pull-key")
+        lab.dovecot("chown", "root:root", "/tmp/lab-pull-key", "/tmp/lab-known-hosts")
+        r = lab.dovecot("doveadm", "sync", "-1", "-R", "-u", pull_u, "ssh", "-p", "2222", "-i", "/tmp/lab-pull-key",
+                        "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
+                        "-o", "UserKnownHostsFile=/tmp/lab-known-hosts", f"root@{gw}",
+                        "doveadm", "dsync-server", "-u", pull_u, check=False)
+        lab.check("P9", "pull_one_way_sync_from_container", r.returncode == 0, rc=r.returncode,
+                  stderr_tail=lab.redact(r.stderr)[-300:])
+        sm = compare(src.export(pull_u), target_tsv(pull_u))
+        lab.check("P9", "pull_message_level_match", sm["verdict"] == "consistent_messages"
+                  and sm["messages_compared"] == 4, verdict=sm["verdict"], messages=sm["messages_compared"])
+    finally:
+        lab.dovecot("rm", "-f", "/tmp/lab-pull-key", "/tmp/lab-known-hosts", check=False)
+        pid = root / "sshd.pid"
+        if pid.exists():
+            subprocess.run(["kill", pid.read_text().strip()], check=False)
+        src.stop()
+        wrapper.unlink(missing_ok=True)
+        shutil.rmtree(keys, ignore_errors=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--workdir", required=True, type=Path)
     parser.add_argument("--report", required=True, type=Path)
-    parser.add_argument("--phases", default="12345678")
+    parser.add_argument("--phases", default="123456789")
     args = parser.parse_args(argv)
     if os.geteuid() != 0:
         print("Run as root on a disposable runner or VM.", file=sys.stderr)
@@ -811,7 +1016,7 @@ def main(argv=None):
     lab = Lab(args.workdir, report)
     steps = {"1": lab.up, "2": lab.provision, "3": lab.preserve_hashes, "4": lab.login_matrix,
              "5": lab.forced_change, "6": lab.release, "7": lab.backup_import,
-             "8": lambda: _p8(lab)}
+             "8": lambda: _p8(lab), "9": lambda: _p9(lab)}
     try:
         for p in args.phases:
             if steps[p]() is False and p == "1":

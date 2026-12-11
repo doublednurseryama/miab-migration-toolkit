@@ -35,10 +35,23 @@ NEAR_QUOTA = 0.9
 SIEVE_TEMPLATE = "doveadm sieve put -u {ACCOUNT} -a {SCRIPT_NAME} < {SCRIPT_FILE}"
 SSH_OPTS = ("-i {KEY_FILE} -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes "
             "-o UserKnownHostsFile={KNOWN_HOSTS}")
+PUSH_SSH_OPTS = ("-i {KEY_FILE} -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes "
+                 "-o UserKnownHostsFile={KNOWN_HOSTS}")
 TRANSPORTS = {
     # Native dsync over SSH (preferred). Run inside the target Dovecot, e.g. for mailcow:
     # docker compose exec -T dovecot-mailcow <command>. The source side runs
     # contrib/dsync_forced_command.py as the key's forced command.
+    # Native dsync over SSH, PUSH from the source (no change to mailcow): run on the SOURCE as root;
+    # the mailcow host's key entry forces contrib/dsync_forced_command.py --mailcow-dir, which runs
+    # dsync-server inside dovecot-mailcow. One-way: the source's mail is not modified.
+    "ssh-dsync-push": {
+        "dsync_backup": "doveadm backup -u {ACCOUNT} ssh " + PUSH_SSH_OPTS +
+                        " {TARGET_SSH_USER}@{TARGET_HOST} doveadm dsync-server -u {ACCOUNT}",
+        "dsync_sync_one_way": "doveadm sync -1 -u {ACCOUNT} ssh " + PUSH_SSH_OPTS +
+                              " {TARGET_SSH_USER}@{TARGET_HOST} doveadm dsync-server -u {ACCOUNT}",
+    },
+    # PULL (below) needs an SSH client inside the target Dovecot; the stock mailcow Dovecot image
+    # (Alpine) has none, so it needs an image change on the mailcow host.
     "ssh-dsync": {
         "dsync_backup": "doveadm backup -R -u {ACCOUNT} ssh " + SSH_OPTS +
                         " {SOURCE_SSH_USER}@{SOURCE_HOST} doveadm dsync-server -u {ACCOUNT}",
@@ -61,6 +74,7 @@ TEMPLATES = TRANSPORTS["staged-maildir"]  # backward-compatible name
 # Migration profiles: which transport each phase uses.
 PROFILES = {
     "ssh-dsync": {"initial": "ssh-dsync", "incremental": "ssh-dsync", "final": "ssh-dsync"},
+    "ssh-dsync-push": {"initial": "ssh-dsync-push", "incremental": "ssh-dsync-push", "final": "ssh-dsync-push"},
     "staged-maildir": {"initial": "staged-maildir", "incremental": "staged-maildir", "final": "staged-maildir"},
     "backup-restore": {"initial": "restored-maildir", "incremental": "restored-maildir", "final": "restored-maildir"},
     "hybrid": {"initial": "restored-maildir", "incremental": "ssh-dsync", "final": "ssh-dsync"},

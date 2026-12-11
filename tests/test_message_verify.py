@@ -72,14 +72,19 @@ class ForcedCommandTests(unittest.TestCase):
         os.chmod(self.allow, mode)
 
     def test_allowed_forms(self):
-        for cmd in ("doveadm dsync-server -u alpha@one.invalid", "doveadm dsync-server -uALPHA@one.invalid -U"):
+        for cmd in ("doveadm dsync-server -u alpha@one.invalid", "doveadm dsync-server -uALPHA@one.invalid -U",
+                    "doveadm dsync-server -u alpha@one.invalid dsync-server",  # as Dovecot 2.3 sends it over SSH
+                    "doveadm dsync-server -u alpha@one.invalid -U dsync-server"):
             self.assertEqual(fc.authorize(cmd, self.allow), "alpha@one.invalid")
 
     def test_refusals(self):
         for cmd in ("", "doveadm dsync-server -u bravo@one.invalid", "doveadm backup -u alpha@one.invalid",
                     "doveadm dsync-server -u alpha@one.invalid; rm -rf /", "doveadm dsync-server -u $(id)",
                     "sh -c 'doveadm dsync-server -u alpha@one.invalid'", "doveadm dsync-server -u alpha",
-                    "doveadm dsync-server -u alpha@one.invalid -x"):
+                    "doveadm dsync-server -u alpha@one.invalid -x",
+                    "doveadm dsync-server -u alpha@one.invalid dsync-server dsync-server",
+                    "doveadm dsync-server -u alpha@one.invalid dsync-server -U",
+                    "doveadm dsync-server dsync-server", "dsync-server"):
             with self.assertRaises(fc.Denied, msg=cmd):
                 fc.authorize(cmd, self.allow)
         self.write({"expires": "2020-01-01T00:00:00+00:00", "accounts": ["alpha@one.invalid"]})
@@ -99,6 +104,53 @@ class ForcedCommandTests(unittest.TestCase):
         self.assertEqual(fc.main(["--allowlist", str(self.allow), "--doveadm", "/bin/false", "extra", "args"]), 1)
 
 
+class PushWrapperTests(unittest.TestCase):
+    """Target-side (--mailcow-dir) mode: runs dsync-server in dovecot-mailcow, nothing else."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        d = Path(self.tmp.name)
+        self.allow = d / "allow.json"
+        self.allow.write_text(json.dumps({"expires": "2099-01-01T00:00:00+00:00", "accounts": ["alpha@one.invalid"]}))
+        os.chmod(self.allow, 0o600)
+        self.mc = d / "mailcow"
+        self.mc.mkdir(mode=0o755)
+        (self.mc / "docker-compose.yml").write_text("services: {}\n")
+        self.out = d / "argv.txt"
+        self.docker = d / "docker"
+        self.docker.write_text(f"#!/bin/sh\npwd > {self.out}\nprintf '%s\\n' \"$@\" >> {self.out}\n")
+        os.chmod(self.docker, 0o755)
+
+    def run_wrapper(self, original, *extra):
+        import subprocess
+        env = dict(os.environ, SSH_ORIGINAL_COMMAND=original)
+        return subprocess.run([sys.executable, str(ROOT / "contrib" / "dsync_forced_command.py"),
+                               "--allowlist", str(self.allow), "--mailcow-dir", str(self.mc),
+                               "--docker", str(self.docker), *extra], env=env, capture_output=True, text=True)
+
+    def test_execs_dsync_server_inside_dovecot_mailcow(self):
+        r = self.run_wrapper("doveadm dsync-server -u alpha@one.invalid")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = self.out.read_text().splitlines()
+        self.assertEqual(Path(lines[0]).resolve(), self.mc.resolve())
+        self.assertEqual(lines[1:], ["compose", "exec", "-T", "dovecot-mailcow", "doveadm", "dsync-server",
+                                     "-u", "alpha@one.invalid"])
+
+    def test_refusals(self):
+        for cmd in ("doveadm dsync-server -u bravo@one.invalid", "id", "docker compose exec -T dovecot-mailcow sh"):
+            r = self.run_wrapper(cmd)
+            self.assertEqual((r.returncode, r.stderr.strip()), (1, "dsync access denied"), cmd)
+        self.assertFalse(self.out.exists())
+        os.chmod(self.mc, 0o777)
+        r = self.run_wrapper("doveadm dsync-server -u alpha@one.invalid")
+        self.assertEqual(r.returncode, 1)
+        os.chmod(self.mc, 0o755)
+        (self.mc / "docker-compose.yml").unlink()
+        self.assertEqual(self.run_wrapper("doveadm dsync-server -u alpha@one.invalid").returncode, 1)
+        self.assertFalse(self.out.exists())
+
+
 class TransportTests(unittest.TestCase):
     def test_transport_templates(self):
         from sync_plan import TRANSPORTS, _phase
@@ -108,8 +160,13 @@ class TransportTests(unittest.TestCase):
         self.assertIn("StrictHostKeyChecking=yes", p["command_template"])
         self.assertTrue(p["command_template"].endswith("doveadm dsync-server -u {ACCOUNT}"))
         self.assertIn("maildir:{STAGING_ROOT}", _phase("final", "dsync_sync_one_way", "staged-maildir")["command_template"])
-        for templates in TRANSPORTS.values():
-            self.assertTrue(templates["dsync_backup"].startswith("doveadm backup -R"))
+        for name, templates in TRANSPORTS.items():
+            want = "doveadm backup -u" if name == "ssh-dsync-push" else "doveadm backup -R"
+            self.assertTrue(templates["dsync_backup"].startswith(want), name)
+        push = TRANSPORTS["ssh-dsync-push"]["dsync_sync_one_way"]
+        self.assertTrue(push.startswith("doveadm sync -1 -u {ACCOUNT} ssh"))  # no -R: local source -> remote
+        self.assertIn("{TARGET_SSH_USER}@{TARGET_HOST}", push)
+        self.assertIn("StrictHostKeyChecking=yes", push)
 
 
 if __name__ == "__main__":
