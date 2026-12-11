@@ -23,5 +23,5 @@ classifiers = [
 miabmig = "miabmig:main"
 
 [tool.setuptools]
-py-modules = ["capture_target", "compat", "diff_runs", "discover", "duplicity_chain", "gates", "inventory", "message_verify", "miabmig", "nextcloud_inventory", "plan", "policy", "restore_stage", "snapshot", "storage_inventory",
+py-modules = ["access_restore", "capture_target", "compat", "credential_gate", "diff_runs", "discover", "duplicity_chain", "gates", "inventory", "message_verify", "miabmig", "nextcloud_inventory", "plan", "policy", "restore_stage", "snapshot", "storage_inventory",
               "sync_plan", "target_inventory", "verify_sync"]

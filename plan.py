@@ -371,8 +371,9 @@ def build_plan(db, api_dir, domains=None, accounts=None, now=None, policy=None, 
             "Dry run only: no apply step exists. Review every action.",
             "Passwords: mailcow API takes plaintext only; hash import is a separate unverified step.",
             "Staged mailboxes use active=2 (login disabled, mail accepted) as a proposal.",
-            "force_pw_update is documented as enforced at mailcow UI login; protocol gating "
-            "until the change is confirmed must be lab-verified.",
+            "force_pw_update blocks only the mailcow UI/API/SOGo (source-read @ 4721f2e); IMAP, POP3, "
+            "SMTP, Sieve, DAV and EAS stay open unless gated, so they start at 0 until the change is "
+            "confirmed (credential_gate.py). Lab verification pending.",
             "Re-plan if any snapshot fingerprint changes.",
         ],
     }

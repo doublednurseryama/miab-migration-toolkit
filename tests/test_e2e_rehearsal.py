@@ -89,6 +89,7 @@ class RehearsalTests(unittest.TestCase):
         write_private({"summary": m_summary, "details": m_details}, messages)
         return run, gates.evaluate(run, self.decisions, verify, message_details=messages)
 
+    @mock.patch.object(compat, "VERIFIED_IMPORT_SCHEMES", frozenset())  # pin the unverified path
     def test_only_lab_evidence_remains(self):
         run, result = self.rehearse()
         g = {x["gate"]: x for x in result["gates"]}

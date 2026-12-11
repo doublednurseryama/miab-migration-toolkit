@@ -37,9 +37,10 @@ Backups made with MIAB's exact arguments (full and `incr`, `--volsize 250`, `--g
 - the names-only chain check reads the real chain correctly (1 full, 1 incremental, 2 restore points, all `.gpg`), and the key file is not inside the backup;
 - the key recovery test passes with the right key; with a wrong key Duplicity fails (GnuPG "Bad session key") and `restore-stage` leaves no staging behind;
 - point-in-time restores return exactly the mail of that point, with Maildir flag suffixes intact, and a restored `users.sqlite` gives the same inventory as the original;
-- pending (needs root + Dovecot 2.3; written, not yet run): restore → `doveadm backup -R` into never-used storage gives a message-for-message match with the source export at the backup point (UIDs unchanged); a later one-way sync after new mail and an expunge matches again.
+- restore → `doveadm backup -R` into never-used storage gives a message-for-message match with the source export at the backup point (UIDs unchanged); a later one-way sync after new mail and an expunge matches again (CI run 48842826743, Dovecot 2.3).
+- the same import inside mailcow's Dovecot container: message-for-message match, stored encrypted by mail_crypt (CI run 48846462031, docs/MAILCOW-LAB.md).
 
-Not proven: real MIAB backups, remote backends (S3, B2, rsync), very large chains, mailcow import, the time a full restore takes.
+Not proven: real MIAB backups, remote backends (S3, B2, rsync), very large chains, the time a full restore takes.
 
 ## Cutover window and mail flow
 

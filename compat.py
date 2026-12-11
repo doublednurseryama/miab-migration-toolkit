@@ -17,7 +17,10 @@ from storage_inventory import storage_inventory
 from target_inventory import summarize, target_facts
 
 STATUSES = ("ok", "info", "action_required", "decision_required", "unknown", "blocker")
-VERIFIED_IMPORT_SCHEMES = frozenset()  # Nothing verified in a lab yet; a prefix is not proof.
+# Lab-verified only (docs/MAILCOW-LAB.md, CI run 48846462031, mailcow 2026-11b @ 4721f2e): a MIAB-format
+# {SHA512-CRYPT} hash in mailbox.password logs in over IMAP, POP3, SMTP and DAV, and a wrong one is refused.
+# Other schemes stay unverified: a prefix is not proof.
+VERIFIED_IMPORT_SCHEMES = frozenset({"SHA512-CRYPT"})
 # mailcow documentation (docs.mailcow.email/models/model-passwd), not lab evidence:
 # schemes mailcow/Dovecot can verify from a stored hash, and which the docs mark SOGo compatible.
 MAILCOW_DOC_VERIFY = frozenset({"BLF-CRYPT", "SSHA512", "SHA512-CRYPT", "SHA256-CRYPT", "ARGON2I", "ARGON2ID"})

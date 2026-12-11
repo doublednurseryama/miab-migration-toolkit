@@ -7,7 +7,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
+import compat
 from plan import PlanRefused, build_plan, summary, write_private
 import synthetic
 
@@ -25,6 +27,7 @@ class PlanTests(unittest.TestCase):
     def by_object(self, plan):
         return {(a["op"], a["object"]): a for a in plan["actions"]}
 
+    @mock.patch.object(compat, "VERIFIED_IMPORT_SCHEMES", frozenset())  # pin the unverified path
     def test_full_plan_statuses(self):
         plan = build_plan(self.db, self.api)
         a = self.by_object(plan)
@@ -69,6 +72,7 @@ class PlanTests(unittest.TestCase):
         for secret in ("$6$", "synthhash", "synthblf", "PLAIN-MD5", "mfa-secret"):
             self.assertNotIn(secret, text)
 
+    @mock.patch.object(compat, "VERIFIED_IMPORT_SCHEMES", frozenset())  # pin the unverified path
     def test_unlimited_quota_needs_acl_and_fits(self):
         api = synthetic.make_target(self.dir / "api2", {
             "domain_all.json": [{"domain_name": "one.invalid", "max_quota_for_mbox": 0, "active": 1}],

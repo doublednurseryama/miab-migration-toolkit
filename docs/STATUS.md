@@ -1,8 +1,12 @@
-# Current status — 2026-12-11 (session 4)
+# Current status — 2026-12-11 (session 4, after the consolidated merge)
 
-Development authorized; production migration not authorized. No actual MIAB or mailcow instance tested. No release or deployment.
+Authoritative baseline: `main` at eb3fb4c (merge of PR #13, which consolidated PRs #2–#12 and the assessment follow-up with all original commits). Regression on that commit: 117 tests, 106 unit tests pass on Python 3.10–3.14; GitHub Actions green. This branch (PR #14): 137 tests (125 unit; 7 Dovecot and 5 Duplicity lab tests pass in CI) and the isolated mailcow lab, 37/37 (docs/MAILCOW-LAB.md). Feature branches are kept until the baseline is verified.
+
+Development authorized; production migration not authorized. Tested only against a throwaway synthetic mailcow; no actual MIAB or production mailcow instance tested. No release or deployment.
 
 ## Implemented (synthetic evidence only)
+
+- Assessment follow-up 7: mailcow credential path (source-read, mailcow 2026-11b @ 4721f2e). Every login is checked by mailcow's `verify_hash()`; `force_pw_update` blocks only the UI/API/SOGo, not IMAP/POP3/SMTP/Sieve/DAV/EAS, so policy now gates all six `*_access` flags until the change. `credential_gate.py` (`miabmig gate-status`) reads a saved mailbox capture and the private plan and reports pending / release-candidate / released / needs-review accounts, with non-executable re-enable proposals in a private file. Shared accounts can become mailcow shared mailboxes (`shared=1`, no login). `access_restore.py` (`miabmig access-restore`, lab hosts only, plan unless `--execute`) re-enables gated flags with explicit fields, exact read-back, stop on drift, lock and private receipt; `gate-status` treats any non-0/1 value as needs-review. Lab (CI run 48834406927, Ubuntu 24.04 php-cli, Dovecot 2.3): mailcow's own `verify_hash()` (fetched at the pinned commit) accepts MIAB-format `doveadm` SHA512-CRYPT hashes (default rounds and `rounds=10000`) and rejects a wrong password. Verifier only: the write into `mailbox.password`, SOGo and the full login path still need the mailcow lab.
 
 - Assessment follow-up 6: backup restore tooling and lab. `restore_stage.py` (`miabmig restore-stage`): guarded Duplicity test restore — plan only unless `--execute`; explicit restore point; allowlisted paths (`mailinabox.version` key test, `mail`, `mail/mailboxes`, `mail/sieve`, `mail/users.sqlite`); staging new/empty, 0700, refused in Git worktrees and under Docker/mailcow/vmail storage; key file without group/other access, ≥43 characters, passed only in Duplicity's environment with a private temporary GnuPG home; minimal environment (`--pass-env` for backend credentials); URL, key and paths never printed; partial staging removed on failure. `lab/duplicity_lab.py` + `tests/test_lab_duplicity.py` (opt-in `MIAB_LAB_DUPLICITY=1`): real encrypted MIAB-style backups → chain check, key test, wrong-key refusal, point-in-time restores, restored users.sqlite inventory, and (with the Dovecot lab; not yet run) restore → import → message-level match → one-way catch-up.
 
@@ -32,22 +36,22 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
 ## Evidence
 
 - 116 tests. 105 unit tests pass on Python 3.10, 3.11, 3.12, 3.13 and 3.14 (synthetic; session 4 first re-ran the session 3 suite independently: 94/94 with 6 lab tests skipped). 6 Dovecot lab tests pass against a real, isolated Dovecot 2.3.21; 5 Duplicity lab tests (4 pass locally with Duplicity 3.2.2 without root; the restore → Dovecot import test needs root + Dovecot and has not run yet). Lab command: `sudo MIAB_LAB_DOVECOT=1 MIAB_LAB_DUPLICITY=1 python3 -m unittest discover -s tests -p 'test_lab_*.py' -v`.
-- GitHub Actions: unit tests on 3.10/3.12/3.13, a packaging smoke test, and the `lab-dovecot` job on Ubuntu 24.04 (Dovecot 2.3), which fails if any lab test is skipped. Prepared but not yet pushed (needs a token with the `workflow` scope): Python 3.14 in the matrix and the Duplicity lab in the lab job, which is what runs the Duplicity + Dovecot restore-import test.
+- GitHub Actions: unit tests on 3.10/3.12/3.13/3.14, a packaging smoke test, and the lab job on Ubuntu 24.04 (Dovecot 2.3 and Duplicity), which fails if any lab test is skipped; it passed 12/12 including restore → Dovecot import → message-level match → catch-up (run 48842826743). The mailcow lab workflow passed 37/37 (run 48846462031).
 - No live MIAB, mailcow or Nextcloud evidence. No production access and no real data.
 
 ## Known gaps
 
 - No apply step, no sync execution, and no live API client beyond read-only `capture`. No Sieve import execution and no Nextcloud migration.
-- Not yet lab-tested on mailcow: MySQL passdb hash verification, SOGo, `force_pw_update` and protocol gating, `add/mailbox` field behaviour, alias-domain equivalence with MIAB `@a -> @b`, and the dsync container wrapper. `VERIFIED_IMPORT_SCHEMES` stays empty until then.
+- Isolated mailcow lab passed 37/37 (CI run 48846462031, docs/MAILCOW-LAB.md): preserved SHA512-CRYPT hashes over IMAP, POP3, SMTP and DAV; six-flag gating; forced change in the UI; `gate-status` and `access-restore`; shared mailbox; and the complete backup-assisted import with mail_crypt. `VERIFIED_IMPORT_SCHEMES` = {SHA512-CRYPT}. Not yet lab-tested: a toolkit hash-import step, rollback, hash rewrite after a change, ManageSieve, EAS, SOGo web login, alias-domain equivalence and the dsync wrapper over SSH.
 - Real MIAB and mailcow versions and environment are not yet discovered: `miabmig discover` is ready but has run only on synthetic trees.
 - Status thresholds (capture window 300 s, skew 900 s, near-quota 90 %) are proposals for review.
 
 ## Next authorized task
 
-1. Owner review of consolidated PR #13 (supersedes #2–#12); merge only with explicit approval.
-2. Owner decisions (recorded for gate G5): sync profile (`ssh-dsync` / `hybrid` / `backup-restore` / `staged-maildir`), credential strategy, Nextcloud authentication path, rollback plan, and backup restore verification.
-3. With approval: an isolated mailcow lab at the planned version, synthetic accounts only. Verify the credential lab test (docs/CREDENTIALS.md), `force_pw_update` and protocol gating, the dsync container wrapper and SSH forced command, the API field semantics, and a test restore from a synthetic Duplicity chain. Record the results, then update `VERIFIED_IMPORT_SCHEMES` with a citation.
-4. Version and environment discovery on the real servers only with explicit approval: `miabmig discover --role source` / `--role target` (read-only; output reviewed before it leaves the host).
+1. Done: isolated mailcow integration lab, 37/37 (docs/MAILCOW-LAB.md). Next lab additions: rollback, hash rewrite after a change, ManageSieve, EAS, SOGo web login, and the dsync wrapper over SSH.
+2. Done: CI runs the Duplicity lab and Python 3.14 (PR #15).
+3. Owner decisions (gate G5): sync profile, credential strategy, Nextcloud authentication path, rollback plan, backup restore verification.
+4. Read-only `miabmig discover` on the real servers only with explicit approval.
 
 No write operations against real systems before the lab results are reviewed.
 
