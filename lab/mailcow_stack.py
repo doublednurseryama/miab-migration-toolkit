@@ -1060,7 +1060,11 @@ CREATE TABLE auto_aliases (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT
     # skips the permitted-sender loop), and the target capture has no sender ACLs, so ACL drift is not seen.
     lab.check("P10", "replan_emits_no_sender_acl_action_for_existing_alias",
               not any(a["op"] == "edit_mailbox_sender_acl" for a in again["actions"]))
-    lab.post("/api/v1/edit/mailbox", {"items": [ann], "attr": {"sender_acl": [f"other@{DOMAIN}"]}})
+    # Seed an unrelated, valid entry (mailcow drops addresses that are not existing aliases or mailboxes;
+    # run 48869746661). A whole mailcow domain is accepted for an admin.
+    lab.post("/api/v1/edit/mailbox", {"items": [ann], "attr": {"sender_acl": [f"@{d2}"]}})
+    seeded = lab.api()._call("GET", f"/api/v1/get/mailbox/{urllib.parse.quote(ann)}").get("sender_acl") or []
+    lab.check("P10", "unrelated_sender_acl_seeded", seeded == [f"@{d2}"], entries=len(seeded))
     applied = _apply_alias_actions(lab, {"actions": [a for a in plan["actions"]
                                                      if a["op"] == "edit_mailbox_sender_acl"]})
     applied2 = _apply_alias_actions(lab, {"actions": [a for a in plan["actions"]
@@ -1068,7 +1072,7 @@ CREATE TABLE auto_aliases (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT
     acl = lab.api()._call("GET", f"/api/v1/get/mailbox/{urllib.parse.quote(ann)}").get("sender_acl") or []
     lab.check("P10", "sender_acl_apply_keeps_existing_entries_and_is_idempotent",
               all(applied.values()) and all(applied2.values())
-              and sorted(acl) == sorted([f"other@{DOMAIN}", f"team@{DOMAIN}"]), entries=len(acl))
+              and sorted(acl) == sorted([f"@{d2}", f"team@{DOMAIN}"]), entries=len(acl))
 
 
 def main(argv=None):
