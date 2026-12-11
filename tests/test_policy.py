@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from policy import GATED_PROTOCOLS, credential_plan, load_policy
+from policy import GATED_PROTOCOLS, PolicyError, credential_plan, load_policy
 
 DOC = frozenset({"SHA512-CRYPT"})
 
@@ -25,7 +25,29 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(params[proto], 0)
         self.assertEqual((params["force_pw_update"], params["protocol_gate"], status),
                          (1, "enable_after_confirmed_password_change", "proposed"))
-        self.assertNotIn("sogo_access", params)  # SOGo is blocked by pending_pw_update itself
+        # Webmail is locked during staging by default (owner decision 2026-12-11); lab P5 showed it opens
+        # after the forced change but before release otherwise.
+        self.assertEqual((params["sogo_access"], params["webmail_gate"]), (0, "enable_at_release"))
+
+    def test_webmail_mode_is_selectable_per_class_and_account(self):
+        pol = self.load({"classes": {"human": {"webmail_during_staging": "open"}},
+                         "accounts": {"b@one.invalid": {"class": "human", "webmail_during_staging": "locked"}}})
+        a, _, _ = credential_plan(pol, "a@one.invalid", "SHA512-CRYPT", DOC, DOC)
+        b, _, _ = credential_plan(pol, "b@one.invalid", "SHA512-CRYPT", DOC, DOC)
+        self.assertEqual((a["sogo_access"], a["webmail_gate"]), (1, "open_during_staging"))
+        self.assertEqual((b["sogo_access"], b["webmail_gate"]), (0, "enable_at_release"))
+        svc, _, _ = credential_plan(self.load({"accounts": {"s@one.invalid": "service"}}), "s@one.invalid",
+                                    "SHA512-CRYPT", DOC, DOC)
+        self.assertEqual(svc["sogo_access"], 0)  # every class defaults to locked
+        for bad in ("closed", True, None):
+            with self.assertRaises(PolicyError):
+                self.load({"classes": {"human": {"webmail_during_staging": bad}}})
+
+    def test_shared_no_login_mailbox_has_no_webmail_flag(self):
+        pol = self.load({"accounts": {"s@one.invalid": {"class": "shared", "mailcow_shared": True}}})
+        params, _, _ = credential_plan(pol, "s@one.invalid", "SHA512-CRYPT", DOC, DOC)
+        self.assertNotIn("sogo_access", params)
+        self.assertNotIn("webmail_gate", params)
 
     def test_gating_can_be_switched_off(self):
         pol = self.load({"classes": {"human": {"gate_protocols_until_changed": False}}})

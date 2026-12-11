@@ -12,7 +12,8 @@ mailcow LAB through its API, one account at a time:
    every protocol not named in it off. Never `active`, which would change a
    login-disabled (active=2) mailbox;
 3. read back and require the gated flags at "1" and every other recorded
-   field (active, sogo_access, force_pw_update, other flags) unchanged.
+   field (active, sogo_access, force_pw_update, other flags) unchanged. sogo_access is released
+   only when the plan locked webmail for staging (policy `webmail_during_staging`).
    Any mismatch stops the run.
 
 An exclusive lock prevents concurrent runs; a private 0600 receipt records
@@ -37,7 +38,7 @@ import urllib.request
 
 from capture_target import CaptureError, check_base_url, read_api_key
 from plan import PlanRefused, _inside_git_worktree
-from policy import GATED_PROTOCOLS
+from policy import GATED_PROTOCOLS, RELEASE_FLAGS
 
 LAB_SUFFIXES = (".test", ".invalid", ".example", ".localhost")
 WATCHED = ("active", "sogo_access", "force_pw_update") + GATED_PROTOCOLS
@@ -117,7 +118,7 @@ def load_proposals(gate_file):
         if not action:
             continue
         protos = [p for p, v in action.get("params", {}).items() if v == 1]
-        if action.get("op") != "edit_mailbox" or not protos or set(protos) - set(GATED_PROTOCOLS):
+        if action.get("op") != "edit_mailbox" or not protos or set(protos) - set(RELEASE_FLAGS):
             raise RestoreError("unexpected proposal in gate file")
         out.append((str(action["object"]).lower(), protos))
     return out

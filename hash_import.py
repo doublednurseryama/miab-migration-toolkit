@@ -61,7 +61,7 @@ import sys
 import compat
 from access_restore import FOLLOW_UP, LAB_SUFFIXES
 from plan import PlanRefused, _inside_git_worktree
-from policy import GATED_PROTOCOLS
+from policy import GATED_PROTOCOLS, RELEASE_FLAGS  # noqa: F401 (GATED_PROTOCOLS re-exported for tests)
 
 # Strict forms of the lab-verified schemes (doveadm pw / crypt(3) output as MIAB stores it).
 HASH_PATTERNS = {
@@ -69,7 +69,7 @@ HASH_PATTERNS = {
 }
 ADDRESS = re.compile(r"[a-z0-9._%+=-]{1,64}@[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+")
 FINGERPRINT = re.compile(r"[0-9a-f]{64}")
-GATE_KEYS = ("force_pw_update",) + GATED_PROTOCOLS
+GATE_KEYS = ("force_pw_update",) + RELEASE_FLAGS  # includes sogo_access when the plan locks webmail
 
 
 class ImportRefused(Exception):
