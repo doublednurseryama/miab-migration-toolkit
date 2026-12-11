@@ -37,12 +37,14 @@ mail.lab.test (127.0.0.1 via /etc/hosts), then proves end to end:
       flush + kick it is refused everywhere and open sessions end;
       gate-status (changed-after = rollback time) is pending again; an
       interrupted rollback is recorded and flushed, and the next run resumes
+  P9  an active alias domain routes a synthetic message to the same local part
 
 Every password is random per run and never printed. The report (JSON) has
 results only. Needs root (Docker), git, Duplicity and GnuPG. Never point it
 at real hosts or data.
 """
 import argparse
+from email.message import EmailMessage
 import email.utils
 import http.cookiejar
 import imaplib
@@ -578,6 +580,45 @@ class Lab:
         self.dovecot("rm", "-rf", "/tmp/lab-import", check=False)
         shutil.rmtree(tmp, ignore_errors=True)
 
+    def alias_routing(self):
+        """Exercise the actual SMTP-to-mailbox mapping of an active alias domain."""
+        alias_domain = "alias.example.invalid"
+        recipient = f"open@{alias_domain}"
+        mailbox_user = f"open@{DOMAIN}"
+        result = self.post("/api/v1/add/alias-domain",
+                           {"alias_domain": alias_domain, "target_domain": DOMAIN, "active": 1})
+        entries = result if isinstance(result, list) else [result]
+        if not self.check("P9", "alias_domain_created",
+                          entries and all(isinstance(item, dict) and item.get("type") == "success"
+                                          for item in entries)):
+            return
+        message_id = email.utils.make_msgid(domain=alias_domain)
+        message = EmailMessage()
+        message["From"] = mailbox_user
+        message["To"] = recipient
+        message["Subject"] = "Synthetic alias routing"
+        message["Message-ID"] = message_id
+        message.set_content("Synthetic alias-domain routing check.")
+        with smtplib.SMTP(HOST, 587, timeout=20) as client:
+            client.starttls(context=self.tls())
+            client.login(mailbox_user, self.pw["open"])
+            refused = client.send_message(message, from_addr=mailbox_user, to_addrs=[recipient])
+        if not self.check("P9", "alias_recipient_accepted", not refused):
+            return
+        deadline = time.monotonic() + 60
+        with imaplib.IMAP4(HOST, 143, timeout=20) as client:
+            client.starttls(ssl_context=self.tls())
+            client.login(mailbox_user, self.pw["open"])
+            while time.monotonic() < deadline:
+                if client.select("INBOX", readonly=True)[0] != "OK":
+                    break
+                status, matches = client.search(None, "HEADER", "Message-ID", f'"{message_id}"')
+                if status == "OK" and matches and matches[0].split():
+                    self.check("P9", "alias_message_received_by_same_local_part", len(matches[0].split()) == 1)
+                    return
+                time.sleep(1)
+        self.check("P9", "alias_message_received_by_same_local_part", False)
+
 
 class _NoFlush(hash_import.ComposeTarget):
     """Rollback without the cache flush and kick, to measure what the flush prevents."""
@@ -713,7 +754,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--workdir", required=True, type=Path)
     parser.add_argument("--report", required=True, type=Path)
-    parser.add_argument("--phases", default="12345678")
+    parser.add_argument("--phases", default="123456789")
     args = parser.parse_args(argv)
     if os.geteuid() != 0:
         print("Run as root on a disposable runner or VM.", file=sys.stderr)
@@ -722,7 +763,7 @@ def main(argv=None):
     lab = Lab(args.workdir, report)
     steps = {"1": lab.up, "2": lab.provision, "3": lab.preserve_hashes, "4": lab.login_matrix,
              "5": lab.forced_change, "6": lab.release, "7": lab.backup_import,
-             "8": lambda: _p8(lab)}
+             "8": lambda: _p8(lab), "9": lab.alias_routing}
     try:
         for p in args.phases:
             if steps[p]() is False and p == "1":

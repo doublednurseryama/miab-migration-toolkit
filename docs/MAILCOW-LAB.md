@@ -38,6 +38,9 @@ The credential review branch binds SQL and Dovecot operations to the local Docke
 
 Run 48877328970 at `8e19703` passed 70/70 on the hardened code, including interrupted rollback recovery and the empty-session kick outcome.
 
+- ManageSieve run 48878482507 at `10bd9b9` and ActiveSync OPTIONS run 48878730048 at `170b009` each passed 77/77. ActiveSync synchronization was not exercised.
+- The alias routing follow-up sends one synthetic message through an active alias domain and checks its exact Message-ID in the corresponding mailbox. Its hosted result remains separate from prior lab runs.
+
 ## Not covered by this lab
 
 - ManageSieve, ActiveSync (EAS) and SOGo web login with a preserved hash.
