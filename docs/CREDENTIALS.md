@@ -49,6 +49,15 @@ mailcow's API accepts plaintext only, so preserved hashes are written to `mailbo
 - Run `gate-status --changed-after <rollback time>` before releasing again. `--changed-after` is now required for every `gate-status` run: mailcow also sets `passwd_update` when it creates a mailbox (epoch seconds) and on every API password edit, so a recorded time only counts if it is later than the import or rollback.
 - Interruption: Ctrl-C or SIGTERM still flush the cache when anything was written, and still write the receipt (`interrupted: true`). A process killed outright leaves `.in-progress` in the receipt directory; the next executing run flushes the cache first (`recovery_flush`) and reports `previous_run_interrupted`. Progress lives in the database, so a re-run resumes with `already_imported` / `already_rolled_back` for finished accounts.
 
+### Webmail during the gate (lab-verified, run 48861126409)
+
+The six `*_access` flags do not gate SOGo webmail. mailcow sends a UI login to SOGo only when `sogo_access=1` and `force_pw_update` is not 1, and SOGo's own IMAP connection skips the protocol check (mailcowauth.php L86–89). So:
+
+- before the forced change, webmail is blocked (`pending_pw_update`);
+- after the change, **webmail works immediately**, while IMAP, POP3, SMTP, Sieve, DAV and EAS stay gated until `access-restore`.
+
+The user has already replaced the preserved password at that point, so this is not a credential exposure. If webmail should also wait for the release, `sogo_access` must be gated as well (owner decision; not implemented). SOGo's own login form is not available (403): every web login goes through the mailcow UI.
+
 ### Selectable credential methods
 
 All methods remain available; the plan records one per account and the owner chooses per class:
