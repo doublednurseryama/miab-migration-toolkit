@@ -1,0 +1,404 @@
+"""Isolated mailcow integration lab (synthetic only; an ephemeral CI runner or a disposable VM).
+
+Brings up mailcow-dockerized at the pinned commit under the lab name
+mail.lab.test (127.0.0.1 via /etc/hosts), then proves end to end:
+
+  P1  stack up, API reachable (self-signed CA of the lab used for TLS)
+  P2  provisioning through the API: domain, a gated human mailbox
+      (force_pw_update=1, six *_access flags 0), an ungated mailbox, a
+      shared mailbox (shared=1) and a never-used import mailbox
+  P3  hash preservation: a MIAB-format {SHA512-CRYPT} hash written into
+      mailbox.password (parameter-checked SQL on stdin), Dovecot auth cache
+      flushed
+  P4  login matrix: preserved password works for IMAP, SMTP AUTH and DAV on
+      the ungated mailbox, a wrong one fails; the gated mailbox is denied on
+      IMAP, POP3, SMTP and DAV; the shared mailbox is denied
+  P5  forced change through the mailcow UI (CSRF-aware session): the
+      preserved password signs in, the API is held back until the change,
+      `edit/self` sets the new password; force_pw_update becomes 0
+  P6  release: `gate-status` on a fresh capture marks the account a
+      release candidate, `access-restore --execute` re-enables it with exact
+      read-back, auth cache flushed; old password fails, new one works on
+      IMAP, SMTP and DAV
+  P7  backup-assisted import: a synthetic MIAB-style STORAGE_ROOT is backed
+      up with MIAB's Duplicity arguments, restored with `restore-stage`,
+      copied into the Dovecot container's private /tmp staging, imported
+      with `doveadm backup -R` into the never-used mailbox, and compared
+      message by message (`message_verify`); stored files are checked to be
+      mail_crypt-encrypted
+
+Every password is random per run and never printed. The report (JSON) has
+results only. Needs root (Docker), git, Duplicity and GnuPG. Never point it
+at real hosts or data.
+"""
+import argparse
+import email.utils
+import http.cookiejar
+import imaplib
+import json
+import mailbox
+import os
+from pathlib import Path
+import poplib
+import re
+import secrets
+import shutil
+import smtplib
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import access_restore  # noqa: E402
+import capture_target  # noqa: E402
+import credential_gate  # noqa: E402
+from lab import duplicity_lab  # noqa: E402
+from lab.mailcow_verify import MAILCOW_COMMIT  # noqa: E402
+import message_verify  # noqa: E402
+from policy import GATED_PROTOCOLS  # noqa: E402
+import restore_stage  # noqa: E402
+
+HOST = "mail.lab.test"
+DOMAIN = "lab.test"
+HASH_RE = re.compile(r"^\{SHA512-CRYPT\}\$6\$(rounds=\d+\$)?[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{86}$")
+FETCH_FIELDS = "mailbox uid guid size.virtual flags hdr.message-id"
+
+
+class Lab:
+    def __init__(self, workdir, report):
+        self.work = Path(workdir)
+        self.mc = self.work / "mailcow"
+        self.report = report
+        self.api_key = "lab-" + secrets.token_hex(24)
+        self.pw = {name: secrets.token_urlsafe(18) for name in ("gated", "open", "temp", "new", "wrong")}
+        self.ca = None
+
+    # ---- helpers -------------------------------------------------------
+    def secrets(self):
+        values = [self.api_key, *self.pw.values()]
+        conf = self.mc / "mailcow.conf"
+        if conf.exists():
+            values += re.findall(r"^(?:DBPASS|DBROOT|REDISPASS)=(.+)$", conf.read_text(), re.M)
+        return [v for v in values if v]
+
+    def redact(self, text):
+        for value in self.secrets():
+            text = text.replace(value, "***")
+        return text
+
+    def check(self, phase, name, ok, **detail):
+        self.report.setdefault("checks", []).append({"phase": phase, "check": name, "pass": bool(ok), **detail})
+        print(f"[{phase}] {name}: {'PASS' if ok else 'FAIL'}", flush=True)
+        return ok
+
+    def sh(self, *args, input_text=None, check=True, cwd=None):
+        return subprocess.run(args, input=input_text, capture_output=True, text=True, check=check,
+                              cwd=cwd or self.mc, timeout=1800)
+
+    def compose(self, *args, input_text=None, check=True):
+        return self.sh("docker", "compose", *args, input_text=input_text, check=check)
+
+    def dovecot(self, *args, input_text=None, check=True):
+        return self.compose("exec", "-T", "dovecot-mailcow", *args, input_text=input_text, check=check)
+
+    def flush_auth_cache(self):
+        self.dovecot("doveadm", "auth", "cache", "flush", check=False)
+
+    def tls(self):
+        return ssl.create_default_context(cafile=str(self.ca))
+
+    def api(self):
+        return access_restore.Api(f"https://{HOST}", self.api_key, self.ca)
+
+    def post(self, path, payload):
+        return self.api()._call("POST", path, payload)
+
+    # ---- P1 ------------------------------------------------------------
+    def up(self):
+        self.work.mkdir(parents=True, exist_ok=True)
+        if not self.mc.exists():
+            self.sh("git", "init", "-q", str(self.mc), cwd=self.work)
+            self.sh("git", "remote", "add", "origin", "https://github.com/mailcow/mailcow-dockerized.git")
+            self.sh("git", "fetch", "-q", "--depth", "1", "origin", MAILCOW_COMMIT)
+            self.sh("git", "checkout", "-q", "FETCH_HEAD")
+        env = dict(os.environ, MAILCOW_HOSTNAME=HOST, MAILCOW_TZ="UTC", SKIP_CLAMD="y")
+        subprocess.run(["./generate_config.sh", "--dev"], cwd=self.mc, env=env, input="y\n", text=True,
+                       capture_output=True, check=True, timeout=600)
+        conf = (self.mc / "mailcow.conf").read_text()
+        for key, value in {"SKIP_LETS_ENCRYPT": "y", "SKIP_IP_CHECK": "y", "SKIP_HTTP_VERIFICATION": "y",
+                           "SKIP_FTS": "y", "SKIP_OLEFY": "y", "API_KEY": self.api_key,
+                           "API_ALLOW_FROM": "0.0.0.0/0,::/0"}.items():
+            conf = re.sub(rf"^#?\s*{key}=.*$", f"{key}={value}", conf, flags=re.M) if re.search(
+                rf"^#?\s*{key}=", conf, re.M) else conf + f"\n{key}={value}\n"
+        (self.mc / "mailcow.conf").write_text(conf)
+        os.chmod(self.mc / "mailcow.conf", 0o600)
+        hosts = Path("/etc/hosts")
+        if HOST not in hosts.read_text():
+            with hosts.open("a") as f:
+                f.write(f"\n127.0.0.1 {HOST}\n")
+        self.compose("pull", "-q")
+        self.compose("up", "-d")
+        self.ca = self.mc / "data" / "assets" / "ssl" / "cert.pem"
+        deadline = time.time() + 900
+        while time.time() < deadline:
+            try:
+                if self.ca.exists():
+                    version = self.api()._call("GET", "/api/v1/get/status/version")
+                    if isinstance(version, dict) and version.get("version"):
+                        self.report["mailcow_version"] = str(version["version"])[:40]
+                        return self.check("P1", "stack_up_api_reachable", True)
+            except Exception:  # noqa: BLE001 - still starting
+                pass
+            time.sleep(10)
+        return self.check("P1", "stack_up_api_reachable", False)
+
+    # ---- P2 ------------------------------------------------------------
+    def provision(self):
+        def ok(result):
+            entries = result if isinstance(result, list) else [result]
+            return all(isinstance(e, dict) and e.get("type") == "success" for e in entries)
+
+        r = self.post("/api/v1/add/domain", {"domain": DOMAIN, "active": "1", "aliases": "20", "mailboxes": "20",
+                                             "defquota": "512", "maxquota": "1024", "quota": "4096"})
+        self.check("P2", "add_domain", ok(r))
+        gated = {p: "0" for p in GATED_PROTOCOLS}
+        boxes = {
+            "gated": dict(gated, force_pw_update="1"),
+            "open": {"force_pw_update": "0"},
+            "import": {"force_pw_update": "0"},
+        }
+        for local, extra in boxes.items():
+            payload = dict({"local_part": local, "domain": DOMAIN, "name": f"Lab {local}", "quota": "512",
+                            "password": self.pw["temp"], "password2": self.pw["temp"], "active": "1"}, **extra)
+            self.check("P2", f"add_mailbox_{local}", ok(self.post("/api/v1/add/mailbox", payload)))
+        r = self.post("/api/v1/add/mailbox", {"local_part": "shared", "domain": DOMAIN, "name": "Lab shared",
+                                              "quota": "512", "password": "", "password2": "", "active": "1",
+                                              "shared": "1"})
+        self.check("P2", "add_shared_mailbox", ok(r))
+        state, _ = self.api().mailbox(f"gated@{DOMAIN}")
+        self.check("P2", "gated_flags_read_back", all(state[p] == "0" for p in GATED_PROTOCOLS)
+                   and state["force_pw_update"] == "1")
+
+    # ---- P3 ------------------------------------------------------------
+    def preserve_hashes(self):
+        dbroot = re.search(r"^DBROOT=(.+)$", (self.mc / "mailcow.conf").read_text(), re.M).group(1).strip()
+        for local in ("gated", "open"):
+            crypt = subprocess.run(["openssl", "passwd", "-6", "-stdin"], input=self.pw[local] + "\n",
+                                   capture_output=True, text=True, check=True).stdout.strip()
+            value = "{SHA512-CRYPT}" + crypt  # exactly the format MIAB stores (doveadm pw -s SHA512-CRYPT)
+            if not HASH_RE.match(value):
+                return self.check("P3", "hash_format", False)
+            sql = (f"UPDATE mailbox SET password='{value}' WHERE username='{local}@{DOMAIN}' "
+                   "AND authsource='mailcow';\n")
+            self.compose("exec", "-T", "-e", f"MYSQL_PWD={dbroot}", "mysql-mailcow", "mysql", "-u", "root",
+                         "mailcow", input_text=sql)
+        self.flush_auth_cache()
+        self.check("P3", "hashes_written_cache_flushed", True)
+
+    # ---- protocol probes ----------------------------------------------
+    def imap(self, user, password):
+        try:
+            c = imaplib.IMAP4("127.0.0.1", 143, timeout=20)
+            c.starttls(ssl_context=self._loose())
+            c.login(user, password)
+            c.logout()
+            return True
+        except (imaplib.IMAP4.error, OSError):
+            return False
+
+    def pop3(self, user, password):
+        try:
+            c = poplib.POP3("127.0.0.1", 110, timeout=20)
+            c.stls(context=self._loose())
+            c.user(user)
+            c.pass_(password)
+            c.quit()
+            return True
+        except (poplib.error_proto, OSError):
+            return False
+
+    def smtp(self, user, password):
+        try:
+            with smtplib.SMTP("127.0.0.1", 587, timeout=20) as c:
+                c.starttls(context=self._loose())
+                c.login(user, password)
+            return True
+        except (smtplib.SMTPException, OSError):
+            return False
+
+    def dav(self, user, password):
+        req = urllib.request.Request(f"https://{HOST}/SOGo/dav/{user}/", method="PROPFIND",
+                                     headers={"Depth": "0"})
+        token = __import__("base64").b64encode(f"{user}:{password}".encode()).decode()
+        req.add_header("Authorization", f"Basic {token}")
+        try:
+            with urllib.request.urlopen(req, timeout=30, context=self.tls()) as r:
+                return r.status in (200, 207)
+        except urllib.error.HTTPError as e:
+            return e.code in (207,)
+        except OSError:
+            return False
+
+    @staticmethod
+    def _loose():
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False  # IMAP/SMTP connect to 127.0.0.1; certificate is for the lab name
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+
+    # ---- P4 ------------------------------------------------------------
+    def login_matrix(self):
+        o, g, s = f"open@{DOMAIN}", f"gated@{DOMAIN}", f"shared@{DOMAIN}"
+        self.check("P4", "preserved_hash_imap", self.imap(o, self.pw["open"]))
+        self.check("P4", "preserved_hash_smtp", self.smtp(o, self.pw["open"]))
+        self.check("P4", "preserved_hash_dav", self.dav(o, self.pw["open"]))
+        self.check("P4", "wrong_password_imap_refused", not self.imap(o, self.pw["wrong"]))
+        self.check("P4", "temporary_api_password_replaced", not self.imap(o, self.pw["temp"]))
+        for proto, fn in (("imap", self.imap), ("pop3", self.pop3), ("smtp", self.smtp), ("dav", self.dav)):
+            self.check("P4", f"gated_{proto}_denied", not fn(g, self.pw["gated"]))
+        self.check("P4", "shared_mailbox_has_no_login", not self.imap(s, self.pw["temp"]) and not self.imap(s, ""))
+
+    # ---- P5 ------------------------------------------------------------
+    def forced_change(self):
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar),
+                                             urllib.request.HTTPSHandler(context=self.tls()))
+
+        def page(path="/", data=None):
+            body = urllib.parse.urlencode(data).encode() if data is not None else None
+            with opener.open(f"https://{HOST}{path}", data=body, timeout=30) as r:
+                return r.status, r.read().decode("utf-8", "replace")
+
+        def token(html):
+            m = re.search(r"csrf_token\W{1,6}([0-9a-f]{64})", html)
+            return m.group(1) if m else ""
+
+        _, html = page("/")
+        _, html = page("/", {"login_user": f"gated@{DOMAIN}", "pass_user": self.pw["gated"],
+                             "csrf_token": token(html)})
+        try:
+            status, held = page("/api/v1/get/mailbox/all")
+            api_held = "pending account setup" in held
+        except urllib.error.HTTPError as e:
+            api_held = e.code == 403
+        self.check("P5", "api_held_until_change", api_held)
+        _, html = page("/user")
+        attr = json.dumps({"user_old_pass": self.pw["gated"], "user_new_pass": self.pw["new"],
+                           "user_new_pass2": self.pw["new"]})
+        try:
+            _, out = page("/api/v1/edit/self", {"attr": attr, "csrf_token": token(html)})
+            changed = '"success"' in out
+        except urllib.error.HTTPError:
+            changed = False
+        self.check("P5", "ui_password_change", changed)
+        state, recorded = self.api().mailbox(f"gated@{DOMAIN}")
+        self.check("P5", "force_flag_cleared_and_change_recorded", state["force_pw_update"] == "0" and recorded)
+        self.check("P5", "flags_still_gated_after_change", all(state[p] == "0" for p in GATED_PROTOCOLS))
+
+    # ---- P6 ------------------------------------------------------------
+    def release(self):
+        tmp = Path(tempfile.mkdtemp(prefix="lab-gate-"))
+        cap = tmp / "capture"
+        capture_target.capture(f"https://{HOST}", self.api_key, cap,
+                               opener=lambda req, timeout: urllib.request.urlopen(req, timeout=timeout,
+                                                                                  context=self.tls()))
+        plan = {"actions": [{"op": "create_mailbox", "object": f"gated@{DOMAIN}",
+                             "params": dict({p: 0 for p in GATED_PROTOCOLS},
+                                            protocol_gate="enable_after_confirmed_password_change")}]}
+        summary, details = credential_gate.evaluate(plan, json.loads((cap / "mailbox_all.json").read_text()))
+        self.check("P6", "gate_status_release_candidate", summary["state_counts"] == {"release_candidate": 1})
+        proposals = [(d["object"], list(d["proposed_action"]["params"])) for d in details if "proposed_action" in d]
+        result = access_restore.run(self.api(), proposals, tmp / "receipts", execute=True)
+        self.check("P6", "access_restore_verified", result["result_counts"] == {"enabled_verified": 1})
+        self.flush_auth_cache()
+        g = f"gated@{DOMAIN}"
+        self.check("P6", "old_password_refused_imap", not self.imap(g, self.pw["gated"]))
+        self.check("P6", "new_password_imap", self.imap(g, self.pw["new"]))
+        self.check("P6", "new_password_smtp", self.smtp(g, self.pw["new"]))
+        self.check("P6", "new_password_dav", self.dav(g, self.pw["new"]))
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # ---- P7 ------------------------------------------------------------
+    def backup_import(self):
+        tmp = Path(tempfile.mkdtemp(prefix="lab-backup-"))
+        storage = tmp / "user-data"
+        md = mailbox.Maildir(str(storage / "mail" / "mailboxes" / DOMAIN / "import"), create=True)
+        for n in range(1, 6):
+            msg = mailbox.MaildirMessage(
+                f"From: s{n}@synth.invalid\r\nTo: import@{DOMAIN}\r\nSubject: lab {n}\r\n"
+                f"Message-ID: <lab{n}@synth.invalid>\r\nDate: {email.utils.formatdate(0)}\r\n\r\nbody {n}\r\n")
+            if n % 2:
+                msg.set_flags("S")
+                msg.set_subdir("cur")
+            md.add(msg)
+        (storage / "backup").mkdir()
+        key = tmp / "secret_key.txt"
+        key.write_text(secrets.token_urlsafe(48) + "\n")
+        os.chmod(key, 0o600)
+        r = duplicity_lab.backup(storage, tmp / "target", key.read_text().strip(), True, tmp / "cache")
+        self.check("P7", "miab_style_encrypted_backup", r.returncode == 0)
+        import duplicity_chain
+        point = duplicity_chain.analyze([p.name for p in (tmp / "target").iterdir()])["latest_restore_point"]
+        res = restore_stage.restore(f"file://{tmp / 'target'}", key, point, "mail/mailboxes", tmp / "staging",
+                                    duplicity_lab.command(), execute=True, timeout=900)
+        self.check("P7", "restore_stage", res.get("result") == "ok")
+        restored = tmp / "staging" / "mailboxes" / DOMAIN / "import"
+        self.compose("cp", str(restored), "dovecot-mailcow:/tmp/lab-import")
+        self.dovecot("chown", "-R", "vmail:vmail", "/tmp/lab-import")
+        user = f"import@{DOMAIN}"
+        r = self.dovecot("doveadm", "backup", "-R", "-u", user, "maildir:/tmp/lab-import", check=False)
+        self.check("P7", "doveadm_backup_into_never_used_mailbox", r.returncode == 0, stderr_lines=len(r.stderr.splitlines()))
+        src = self.dovecot("doveadm", "-o", "mail_location=maildir:/tmp/lab-import", "-f", "tab", "fetch", "-u", user,
+                           FETCH_FIELDS, "all", check=False).stdout
+        dst = self.dovecot("doveadm", "-f", "tab", "fetch", "-u", user, FETCH_FIELDS, "all", check=False).stdout
+        cmp_dir = tmp / "cmp"
+        (cmp_dir / "s").mkdir(parents=True)
+        (cmp_dir / "t").mkdir()
+        (cmp_dir / "s" / "import.tsv").write_text(src)
+        (cmp_dir / "t" / "import.tsv").write_text(dst)
+        summary = message_verify.compare_dirs(cmp_dir / "s", cmp_dir / "t")[0]
+        self.check("P7", "message_level_match", summary["verdict"] == "consistent_messages"
+                   and summary["messages_compared"] == 5, verdict=summary["verdict"],
+                   messages=summary["messages_compared"])
+        enc = self.dovecot("sh", "-c", f"head -c 6 \"$(find /var/vmail/{DOMAIN}/import -type f -path '*/cur/*' "
+                                       "| head -1)\"", check=False).stdout
+        self.check("P7", "stored_mail_is_mail_crypt_encrypted", enc.startswith("CRYPTED"))
+        self.dovecot("rm", "-rf", "/tmp/lab-import", check=False)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--workdir", required=True, type=Path)
+    parser.add_argument("--report", required=True, type=Path)
+    parser.add_argument("--phases", default="1234567")
+    args = parser.parse_args(argv)
+    if os.geteuid() != 0:
+        print("Run as root on a disposable runner or VM.", file=sys.stderr)
+        return 2
+    report = {"schema_version": 1, "scope": "mailcow-integration-lab", "mailcow_commit": MAILCOW_COMMIT}
+    lab = Lab(args.workdir, report)
+    steps = {"1": lab.up, "2": lab.provision, "3": lab.preserve_hashes, "4": lab.login_matrix,
+             "5": lab.forced_change, "6": lab.release, "7": lab.backup_import}
+    try:
+        for p in args.phases:
+            if steps[p]() is False and p == "1":
+                break
+    except Exception as exc:  # noqa: BLE001 - recorded, run fails
+        lab.check("ERR", f"phase_exception_{type(exc).__name__}", False, message=lab.redact(str(exc))[:300])
+    checks = report.get("checks", [])
+    report["passed"] = sum(c["pass"] for c in checks)
+    report["failed"] = sum(not c["pass"] for c in checks)
+    args.report.write_text(json.dumps(report, indent=2, sort_keys=True))
+    print(json.dumps({k: report[k] for k in ("passed", "failed")}))
+    return 0 if checks and not report["failed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
