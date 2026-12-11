@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import compat
+from unittest import mock
 
 from compat import report
 from inventory import inventory, quota_bytes
@@ -150,6 +152,7 @@ class CompatibilityTests(Base):
     def checks(self, result):
         return {c["check"]: c for c in result["checks"]}
 
+    @mock.patch.object(compat, "VERIFIED_IMPORT_SCHEMES", frozenset())  # pin the unverified path
     def test_full_report(self):
         out = report(self.db, self.api, self.root)
         c = self.checks(out)
@@ -183,6 +186,7 @@ class CompatibilityTests(Base):
         self.assertEqual(sum(out["status_totals"].values()), len(out["checks"]))
         self.assertNoLeak(out)
 
+    @mock.patch.object(compat, "VERIFIED_IMPORT_SCHEMES", frozenset())  # pin the unverified path
     def test_recognized_prefix_never_means_ready(self):
         clean = synthetic.make_miab(self.dir / "clean.sqlite",
                                     users=[("alpha@one.invalid", "{SHA512-CRYPT}$6$synth", "", "0")],
@@ -190,6 +194,21 @@ class CompatibilityTests(Base):
         out = report(clean, self.api)
         self.assertEqual(self.checks(out)["password_hash_import"]["status"], "unknown")
         self.assertFalse(out["migration_ready"])
+
+    def test_lab_verified_scheme_is_ok_but_never_ready(self):
+        # compat.VERIFIED_IMPORT_SCHEMES as shipped (docs/MAILCOW-LAB.md, CI run 48846462031).
+        self.assertEqual(compat.VERIFIED_IMPORT_SCHEMES, frozenset({"SHA512-CRYPT"}))
+        clean = synthetic.make_miab(self.dir / "verified.sqlite",
+                                    users=[("alpha@one.invalid", "{SHA512-CRYPT}$6$synth", "", "0")],
+                                    aliases=[], auto=[], mfa=[])
+        out = report(clean, self.api)
+        self.assertEqual(self.checks(out)["password_hash_import"]["status"], "ok")
+        self.assertFalse(out["migration_ready"])
+        mixed = synthetic.make_miab(self.dir / "mixed.sqlite",
+                                    users=[("alpha@one.invalid", "{SHA512-CRYPT}$6$synth", "", "0"),
+                                           ("bravo@one.invalid", "{SHA256-CRYPT}$5$synth", "", "0")],
+                                    aliases=[], auto=[], mfa=[])
+        self.assertNotEqual(self.checks(report(mixed, self.api))["password_hash_import"]["status"], "ok")
 
     def test_missing_target_evidence_is_unknown(self):
         empty_dir = self.dir / "nothing"
