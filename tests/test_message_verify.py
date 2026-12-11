@@ -72,14 +72,16 @@ class ForcedCommandTests(unittest.TestCase):
         os.chmod(self.allow, mode)
 
     def test_allowed_forms(self):
-        for cmd in ("doveadm dsync-server -u alpha@one.invalid", "doveadm dsync-server -uALPHA@one.invalid -U"):
+        for cmd in ("doveadm dsync-server -u alpha@one.invalid", "doveadm dsync-server -uALPHA@one.invalid -U",
+                    "doveadm dsync-server -u alpha@one.invalid dsync-server"):
             self.assertEqual(fc.authorize(cmd, self.allow), "alpha@one.invalid")
 
     def test_refusals(self):
         for cmd in ("", "doveadm dsync-server -u bravo@one.invalid", "doveadm backup -u alpha@one.invalid",
                     "doveadm dsync-server -u alpha@one.invalid; rm -rf /", "doveadm dsync-server -u $(id)",
                     "sh -c 'doveadm dsync-server -u alpha@one.invalid'", "doveadm dsync-server -u alpha",
-                    "doveadm dsync-server -u alpha@one.invalid -x"):
+                    "doveadm dsync-server -u alpha@one.invalid -x",
+                    "doveadm dsync-server -u alpha@one.invalid dsync-server dsync-server"):
             with self.assertRaises(fc.Denied, msg=cmd):
                 fc.authorize(cmd, self.allow)
         self.write({"expires": "2020-01-01T00:00:00+00:00", "accounts": ["alpha@one.invalid"]})

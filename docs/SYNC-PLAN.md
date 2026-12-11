@@ -21,6 +21,8 @@ The target Dovecot pulls with `doveadm sync -1 -R -u {ACCOUNT} ssh … {SOURCE_S
 
 The SSH follow-up adds a disposable hosted test with a separate loopback-only daemon, ephemeral keys and a forced command. It exercises a successful transfer, denial for a non-allowlisted account and unrelated command, and rejection of a mismatched host key. The fixture requires `MIAB_LAB_SSH=1` in addition to the Dovecot lab opt-in. Hosted validation is tracked on the SSH lab branch.
 
+The first hosted transport test observed Dovecot 2.3 appending one literal `dsync-server` token to the end of the SSH request. The wrapper recognizes that exact protocol form and still executes a fixed argument vector after checking the allowlist.
+
 On the source (only after approval), a dedicated key is restricted in `authorized_keys`:
 
 ```

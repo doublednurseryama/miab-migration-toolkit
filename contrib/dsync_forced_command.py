@@ -6,8 +6,9 @@ migration key's authorized_keys entry, for example:
 
   restrict,from="<target address>",command="/usr/local/sbin/dsync-forced-command --allowlist /etc/dsync-migration/allowlist.json" ssh-ed25519 <public key> migration-<date>
 
-It accepts exactly `doveadm dsync-server -u <account>` (optionally followed
-by `-U`) from SSH_ORIGINAL_COMMAND, for accounts listed in an allowlist
+It accepts `doveadm dsync-server -u <account>` (optionally followed by
+`-U` or the single extra `dsync-server` token emitted by Dovecot 2.3)
+from SSH_ORIGINAL_COMMAND, for accounts listed in an allowlist
 that expires, and execs doveadm directly (no shell). Everything else is
 refused with exit status 1. The allowlist is JSON:
 
@@ -55,7 +56,10 @@ def parse_command(original):
     if not original or any(c in original for c in "\n\r;&|`$<>\\\"'(){}*?[]~"):
         raise Denied("command refused")
     tokens = original.split()
-    if tokens[-1:] == ["-U"]:
+    if len(tokens) == 5 and tokens[-1] == "dsync-server":
+        # Dovecot 2.3 appends this exact token to the SSH remote command.
+        tokens = tokens[:-1]
+    elif tokens[-1:] == ["-U"]:
         tokens = tokens[:-1]
     if len(tokens) == 3 and tokens[:2] == ["doveadm", "dsync-server"] and tokens[2].startswith("-u"):
         tokens = tokens[:2] + ["-u", tokens[2][2:]]
