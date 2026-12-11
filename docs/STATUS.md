@@ -41,6 +41,7 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
 
 - Guarded hash import (`hash_import.py`, `miabmig hash-import`, lab only; docs/CREDENTIALS.md): plan-selected, strict pattern, all-or-nothing preflight, compare-and-swap write with read-back, auth-cache flush, no secrets on command lines or in receipts. The mailcow lab's P3 now uses it.
 - Planner: every `create_domain` carries `restart_sogo: 1` (required for DAV/EAS; README).
+- Rollback and interruption recovery (`hash-import --rollback`; docs/CREDENTIALS.md): source hash and planned gate restored in one compare-and-swap, read-back, cache flush and session kick; interrupted runs flush and record, killed runs are detected and the next run flushes first and resumes. `gate-status` now requires `--changed-after` (mailcow sets `passwd_update` at creation). Lab P8 covers hash conversion, the pre-hashed API method, measured cache masking, rollback and interruption.
 
 ## Known gaps
 

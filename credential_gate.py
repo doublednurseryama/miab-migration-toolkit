@@ -9,8 +9,8 @@ This report compares a saved read-only `get/mailbox/all` capture with the
 private provisioning plan and lists per gated account:
 
   pending_change         force_pw_update still 1
-  release_candidate      change recorded (passwd_update set, after
-                         --changed-after if given), flags still 0
+  release_candidate      change recorded (passwd_update at/after the
+                         required --changed-after), flags still 0
   released               all gated flags 1 again
   partially_released     some flags 1, some 0
   needs_review           force_pw_update 0 without a recorded change, or
@@ -20,6 +20,11 @@ private provisioning plan and lists per gated account:
 Proposed `edit/mailbox` re-enable actions go to a private --out file
 (0600, never in a Git worktree) and are NOT executable: an operator applies
 them after review. stdout carries counts only.
+
+--changed-after is required: mailcow also sets passwd_update when it creates
+a mailbox (epoch seconds; functions.mailbox.inc.php L977) and on any API
+password edit, so a recorded time only proves a change made after the
+import or rollback the operator names (mailcow server time).
 """
 import argparse
 import datetime
@@ -33,8 +38,12 @@ from target_inventory import _load, _records
 
 
 def _when(text):
+    """ISO/MySQL datetime, or epoch seconds (mailcow's creation value), as naive UTC-or-server time."""
+    text = str(text).strip()
+    if text.isdigit():
+        return datetime.datetime.fromtimestamp(int(text), datetime.timezone.utc).replace(tzinfo=None)
     try:
-        return datetime.datetime.fromisoformat(str(text).replace("Z", "+00:00").replace(" ", "T"))
+        return datetime.datetime.fromisoformat(text.replace("Z", "+00:00").replace(" ", "T"))
     except ValueError:
         return None
 
@@ -48,13 +57,15 @@ def gated_accounts(plan):
     return out
 
 
-def evaluate(plan, mailboxes, changed_after=None):
+def evaluate(plan, mailboxes, changed_after):
     gated = gated_accounts(plan)
     by_user = {}
     for m in mailboxes if isinstance(mailboxes, list) else []:
         if isinstance(m, dict) and m.get("username"):
             by_user[str(m["username"]).lower()] = m
     threshold = _when(changed_after) if changed_after else None
+    if threshold is None:
+        raise ValueError("changed_after must be a valid time (the import or rollback time)")
     details, counts = [], {}
     for address, protos in sorted(gated.items()):
         m = by_user.get(address)
@@ -64,11 +75,7 @@ def evaluate(plan, mailboxes, changed_after=None):
             attrs = m.get("attributes") if isinstance(m.get("attributes"), dict) else {}
             forced = str(attrs.get("force_pw_update", "")) == "1"
             changed_at = _when(attrs.get("passwd_update")) if attrs.get("passwd_update") else None
-            if changed_at and threshold:
-                a, b = changed_at.replace(tzinfo=None), threshold.replace(tzinfo=None)
-                changed = a >= b
-            else:
-                changed = changed_at is not None
+            changed = bool(changed_at) and changed_at.replace(tzinfo=None) >= threshold.replace(tzinfo=None)
             flags = [str(attrs.get(p, "")) == "1" for p in protos]
             values = [str(attrs.get(p, "")) for p in protos] + [str(attrs.get("force_pw_update", ""))]
             if any(v not in ("0", "1") for v in values):
@@ -100,7 +107,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--plan", required=True, type=Path, help="Private provisioning_plan.json from a run")
     parser.add_argument("--api-dir", required=True, type=Path, help="Saved read-only capture (mailbox_all.json)")
-    parser.add_argument("--changed-after", help="Only count changes at/after this time (mailcow server time)")
+    parser.add_argument("--changed-after", required=True,
+                        help="Only count changes at/after this time: the hash import or rollback time "
+                             "(mailcow server time, e.g. 2026-12-11T18:00:00)")
     parser.add_argument("--out", type=Path, help="Private 0600 file for per-account states and proposed actions")
     args = parser.parse_args(argv)
     try:
@@ -113,7 +122,11 @@ def main(argv=None):
     if mailboxes is None:
         print("Gate status failed: mailbox capture unavailable or malformed.", file=sys.stderr)
         return 2
-    summary, details = evaluate(plan, mailboxes, args.changed_after)
+    try:
+        summary, details = evaluate(plan, mailboxes, args.changed_after)
+    except ValueError as exc:
+        print(f"Gate status refused: {exc}.", file=sys.stderr)
+        return 2
     if args.out:
         try:
             write_private({"summary": summary, "details": details}, args.out)

@@ -28,6 +28,18 @@ the mysql container: SQL is sent on stdin to
 An exclusive lock prevents concurrent runs; a private 0600 receipt records
 results per mailbox (no hashes, no fingerprints).
 
+--rollback restores the source hash and, in the same compare-and-swap
+statement, sets force_pw_update and the gated *_access flags back to the
+planned values (no gate precondition: the user may already have changed
+the password and been released). Afterwards the auth cache is flushed and
+open IMAP/POP3 sessions of each rolled-back user are ended (doveadm kick).
+Run `gate-status --changed-after <rollback time>` before releasing again.
+
+Interruption: SIGINT/SIGTERM still write the receipt and flush the cache
+if anything was written. A killed run leaves `.in-progress` in the receipt
+directory; the next executing run flushes the cache first and reports it.
+The database is the record of progress, so re-running resumes safely.
+
 Lab verification: docs/MAILCOW-LAB.md. MAILCOW_HOSTNAME must be a lab name
 (.test, .invalid, .example, .localhost or loopback): production writes are
 not authorized and not possible here.
@@ -40,6 +52,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -160,13 +173,21 @@ def read_sql(addresses, hashes):
     return "\n".join(rows) + "\n"
 
 
-def update_sql(address, value, fingerprint, expect):
+def update_sql(address, value, fingerprint, expect, regate=False):
+    """Compare-and-swap write. Import: only while the gate state is still the planned one.
+    Rollback (regate): restore the source hash and set the planned gate values in the same statement."""
     if not FINGERPRINT.fullmatch(fingerprint):
         raise ImportRefused("unexpected fingerprint")
-    return (f"UPDATE mailbox SET password={q(value)} WHERE username={q(address)} AND authsource='mailcow'"
-            f" AND SHA2(password,256)={q(fingerprint)}{gate_conditions(expect)};\n"
+    gate = {k: v for k, v in sorted(expect.items()) if k in GATE_KEYS and v in ("0", "1")}
+    setter = f"password={q(value)}"
+    if regate and gate:
+        setter += ", attributes=JSON_SET(attributes" + "".join(f",'$.{k}',{q(v)}" for k, v in gate.items()) + ")"
+    guard = "" if regate else gate_conditions(gate)
+    return (f"UPDATE mailbox SET {setter} WHERE username={q(address)} AND authsource='mailcow'"
+            f" AND SHA2(password,256)={q(fingerprint)}{guard};\n"
             f"SELECT ROW_COUNT();\n"
-            f"SELECT COUNT(*) FROM mailbox WHERE username={q(address)} AND password={q(value)};\n")
+            f"SELECT COUNT(*) FROM mailbox WHERE username={q(address)} AND password={q(value)}"
+            f"{gate_conditions(gate)};\n")
 
 
 class ComposeTarget:
@@ -178,9 +199,12 @@ class ComposeTarget:
     def __init__(self, mailcow_dir, runner=subprocess.run):
         self.dir, self.runner = Path(mailcow_dir), runner
 
+    def _run(self, service, *cmd, stdin=None):
+        return self.runner(("docker", "compose", "exec", "-T", service) + tuple(cmd), input=stdin, text=True,
+                           capture_output=True, cwd=self.dir, timeout=300)
+
     def _exec(self, service, *cmd, stdin=None):
-        r = self.runner(("docker", "compose", "exec", "-T", service) + tuple(cmd), input=stdin, text=True,
-                        capture_output=True, cwd=self.dir, timeout=300)
+        r = self._run(service, *cmd, stdin=stdin)
         if r.returncode != 0:
             raise ImportRefused(f"{service} command failed (exit {r.returncode})")
         return r.stdout
@@ -202,14 +226,18 @@ class ComposeTarget:
                 "attributes": {k: str(attrs.get(k)) for k in GATE_KEYS if k in (attrs or {})}}
         return out
 
-    def swap(self, address, value, fingerprint, expect):
-        lines = self.sql(update_sql(address, value, fingerprint, expect))
+    def swap(self, address, value, fingerprint, expect, regate=False):
+        lines = self.sql(update_sql(address, value, fingerprint, expect, regate))
         if len(lines) != 2:
             raise ImportRefused("unexpected database answer")
         return int(lines[0]), int(lines[1])
 
     def flush(self):
         self._exec("dovecot-mailcow", "doveadm", "auth", "cache", "flush")
+
+    def kick(self, address):
+        """End open IMAP/POP3 sessions of one user; True if doveadm accepted the request."""
+        return self._run("dovecot-mailcow", "doveadm", "kick", check_address(address)).returncode == 0
 
 
 def check_inputs(plan, hashes):
@@ -220,10 +248,10 @@ def check_inputs(plan, hashes):
         check_hash(hashes[a])
 
 
-def open_receipt(receipt_dir, stamp):
+def open_receipt(receipt_dir, stamp, scope):
     """Create a new 0600 receipt file; never overwrite one from an earlier run."""
     for n in range(100):
-        path = receipt_dir / (f"hash-import-{stamp}.json" if n == 0 else f"hash-import-{stamp}-{n}.json")
+        path = receipt_dir / (f"{scope}-{stamp}.json" if n == 0 else f"{scope}-{stamp}-{n}.json")
         try:
             return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
@@ -231,20 +259,28 @@ def open_receipt(receipt_dir, stamp):
     raise ImportRefused("too many receipts with the same timestamp")
 
 
-def preflight(target, plan, hashes):
-    """Return ({address: (status, fingerprint)}, {address: problem}); any problem refuses the run."""
+def preflight(target, plan, hashes, mode="import"):
+    """Return ({address: (status, fingerprint)}, {address: problem}); any problem refuses the run.
+
+    import:   the gate state must still be the planned one; a mailbox already holding the source hash is
+              reported as already imported.
+    rollback: no gate precondition (the user may have changed the password and been released); a mailbox
+              that already holds the source hash with the planned gate state is already rolled back."""
     check_inputs(plan, hashes)
     state = target.read(sorted(plan), hashes)
     problems, ready = {}, {}
     for a, expect in sorted(plan.items()):
         row = state.get(a)
+        gate_ok = row is not None and all(row["attributes"].get(k) == v for k, v in expect.items())
         if row is None:
             problems[a] = "not_on_target"
         elif row["authsource"] != "mailcow":
             problems[a] = "not_mailcow_authsource"
-        elif row["imported"]:
+        elif mode == "import" and row["imported"]:
             ready[a] = ("already_imported", None)
-        elif any(row["attributes"].get(k) != v for k, v in expect.items()):
+        elif mode == "rollback" and row["imported"] and gate_ok:
+            ready[a] = ("already_rolled_back", None)
+        elif mode == "import" and not gate_ok:
             problems[a] = "gate_state_differs_from_plan"
         elif not FINGERPRINT.fullmatch(row["pw_fp"]):
             problems[a] = "unreadable_password_state"
@@ -253,7 +289,23 @@ def preflight(target, plan, hashes):
     return ready, problems
 
 
-def run(target, plan, hashes, receipt_dir, execute=False, now=None):
+class Interrupted(BaseException):
+    """SIGTERM during a run: unwinds like KeyboardInterrupt so the receipt and cache flush still happen."""
+
+
+MARKER = ".in-progress"
+STOP_RESULTS = ("changed_concurrently", "readback_mismatch", "error")
+
+
+def run(target, plan, hashes, receipt_dir, execute=False, now=None, mode="import"):
+    """Import (default) or roll back preserved hashes; see the module docstring.
+
+    Interruption recovery: an execute run leaves a marker file until it ends. If a later run finds it
+    (the earlier process was killed), it reports previous_run_interrupted and, when executing, flushes the
+    auth cache first, because the killed run may have written without flushing. The database itself is
+    the record of progress: compare-and-swap writes make a re-run resume safely (already_* results)."""
+    if mode not in ("import", "rollback"):
+        raise ImportRefused("unknown mode")
     check_inputs(plan, hashes)
     receipt_dir = Path(receipt_dir).absolute()
     if _inside_git_worktree(receipt_dir / "x"):
@@ -264,54 +316,75 @@ def run(target, plan, hashes, receipt_dir, execute=False, now=None):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         lock.close()
-        raise ImportRefused("another hash import is running")
+        raise ImportRefused("another hash import or rollback is running")
+    scope = "hash-import" if mode == "import" else "hash-rollback"
+    done = "imported_verified" if mode == "import" else "rolled_back_verified"
     stamp = (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
-    receipt = {"schema_version": 1, "scope": "hash-import", "executed": execute, "started": stamp,
-               "accounts": [], "refused": None, "stopped_early": False, "cache_flushed": False}
-    counts = {}
+    marker = receipt_dir / MARKER
+    receipt = {"schema_version": 1, "scope": scope, "executed": execute, "started": stamp, "accounts": [],
+               "refused": None, "stopped_early": False, "interrupted": False, "cache_flushed": False,
+               "previous_run_interrupted": marker.exists(), "recovery_flush": False, "kicked": 0}
+    counts, wrote = {}, []
     try:
-        ready, problems = preflight(target, plan, hashes)
+        if execute:
+            if receipt["previous_run_interrupted"]:
+                target.flush()
+                receipt["recovery_flush"] = True
+            marker.write_text(json.dumps({"scope": scope, "started": stamp}))
+            os.chmod(marker, 0o600)
+        ready, problems = preflight(target, plan, hashes, mode)
         if problems:
             receipt["refused"] = "preflight"
             receipt["accounts"] = [{"object": a, "result": r} for a, r in sorted(problems.items())]
             counts = {r: sum(1 for x in problems.values() if x == r) for r in set(problems.values())}
             counts["not_attempted"] = len(ready)
         else:
-            wrote = False
             for a, (status, fp) in sorted(ready.items()):
                 entry = {"object": a}
-                if status == "already_imported":
-                    entry["result"] = "already_imported"
+                if status != "ready":
+                    entry["result"] = status
                 elif not execute:
-                    entry["result"] = "would_import"
+                    entry["result"] = "would_import" if mode == "import" else "would_roll_back"
                 else:
                     try:
-                        changed, matches = target.swap(a, hashes[a], fp, plan[a])
-                        wrote = wrote or changed > 0
-                        entry["result"] = ("imported_verified" if (changed, matches) == (1, 1)
+                        changed, matches = target.swap(a, hashes[a], fp, plan[a], regate=(mode == "rollback"))
+                        if changed > 0:
+                            wrote.append(a)
+                        entry["result"] = (done if (changed, matches) == (1, 1)
                                            else "changed_concurrently" if changed == 0 else "readback_mismatch")
                     except (ImportRefused, OSError, ValueError) as exc:
                         entry["result"] = "error"
                         entry["error"] = str(exc) if isinstance(exc, ImportRefused) else type(exc).__name__
                 receipt["accounts"].append(entry)
                 counts[entry["result"]] = counts.get(entry["result"], 0) + 1
-                if entry["result"] in ("changed_concurrently", "readback_mismatch", "error"):
+                if entry["result"] in STOP_RESULTS:
                     receipt["stopped_early"] = True
                     break
-            if wrote:
-                target.flush()
-                receipt["cache_flushed"] = True
+    except (KeyboardInterrupt, Interrupted):
+        receipt["interrupted"] = True
+        raise
     finally:
-        receipt["result_counts"] = counts
-        fd = open_receipt(receipt_dir, stamp)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(receipt, f, indent=2, sort_keys=True)
-        fcntl.flock(lock, fcntl.LOCK_UN)
-        lock.close()
-    return {"schema_version": 1, "scope": "hash-import", "executed": execute, "planned": len(plan),
+        try:
+            if wrote:
+                target.flush()  # also after an interruption: a cached success must not outlive a write
+                receipt["cache_flushed"] = True
+                if mode == "rollback":
+                    receipt["kicked"] = sum(1 for a in wrote if target.kick(a))
+            if execute and not receipt["interrupted"] and marker.exists():
+                marker.unlink()
+        finally:
+            receipt["result_counts"] = counts
+            fd = open_receipt(receipt_dir, stamp, scope)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(receipt, f, indent=2, sort_keys=True)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            lock.close()
+    return {"schema_version": 1, "scope": scope, "executed": execute, "planned": len(plan),
             "refused": receipt["refused"], "result_counts": counts, "stopped_early": receipt["stopped_early"],
-            "cache_flushed": receipt["cache_flushed"],
-            "follow_up": None if receipt["cache_flushed"] or not counts.get("imported_verified") else FOLLOW_UP,
+            "cache_flushed": receipt["cache_flushed"], "kicked": receipt["kicked"],
+            "previous_run_interrupted": receipt["previous_run_interrupted"],
+            "recovery_flush": receipt["recovery_flush"],
+            "follow_up": None if receipt["cache_flushed"] or not counts.get(done) else FOLLOW_UP,
             "migration_ready": False}
 
 
@@ -322,14 +395,25 @@ def main(argv=None):
     parser.add_argument("--mailcow-dir", required=True, type=Path, help="mailcow-dockerized directory of the LAB")
     parser.add_argument("--receipt-dir", required=True, type=Path, help="Private receipt directory")
     parser.add_argument("--execute", action="store_true", help="Write (default: preflight only)")
+    parser.add_argument("--rollback", action="store_true",
+                        help="Restore the source hash and re-apply the planned gate (force_pw_update, *_access)")
     args = parser.parse_args(argv)
+
+    def on_term(signum, frame):
+        raise Interrupted()
+    signal.signal(signal.SIGTERM, on_term)
     try:
         check_lab_hostname(mailcow_hostname(args.mailcow_dir))
         plan = load_plan(args.plan)
         if not plan:
             raise ImportRefused("the plan has no proposed preserve_source_hash mailboxes")
         hashes = load_source_hashes(args.source_db, set(plan))
-        result = run(ComposeTarget(args.mailcow_dir), plan, hashes, args.receipt_dir, args.execute)
+        result = run(ComposeTarget(args.mailcow_dir), plan, hashes, args.receipt_dir, args.execute,
+                     mode="rollback" if args.rollback else "import")
+    except (KeyboardInterrupt, Interrupted):
+        print("Hash import interrupted: receipt written; re-run to resume (cache flushed if anything was written).",
+              file=sys.stderr)
+        return 130
     except (ImportRefused, PlanRefused, sqlite3.Error, json.JSONDecodeError, OSError) as exc:
         detail = str(exc) if isinstance(exc, (ImportRefused, PlanRefused)) else type(exc).__name__
         print(f"Hash import refused: {detail}.", file=sys.stderr)
