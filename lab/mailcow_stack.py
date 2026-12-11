@@ -196,6 +196,25 @@ class Lab:
         time.sleep(20)  # postscreen/submission settle
         return self.check("P1", "mail_services_greeting", all(ready.values()), **ready)
 
+    def wait_sogo(self, timeout=300):
+        """After the SOGo restart, wait until an unauthenticated DAV request reaches nginx's challenge
+        and SOGo answers again (any status other than a 502/503/504 from the proxy)."""
+        deadline = time.time() + timeout
+        status = None
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(f"https://{HOST}/SOGo/", timeout=15, context=self.tls()) as r:
+                    status = r.status
+            except urllib.error.HTTPError as e:
+                status = e.code
+            except OSError as e:
+                status = type(e).__name__
+            if isinstance(status, int) and status not in (502, 503, 504):
+                time.sleep(10)
+                return self.check("P2", "sogo_restarted_and_reachable", True, status=status)
+            time.sleep(5)
+        return self.check("P2", "sogo_restarted_and_reachable", False, status=str(status))
+
     # ---- P2 ------------------------------------------------------------
     def provision(self):
         def ok(result):
@@ -203,8 +222,13 @@ class Lab:
             return all(isinstance(e, dict) and e.get("type") == "success" for e in entries)
 
         r = self.post("/api/v1/add/domain", {"domain": DOMAIN, "active": "1", "aliases": "20", "mailboxes": "20",
-                                             "defquota": "512", "maxquota": "1024", "quota": "4096"})
+                                             "defquota": "512", "maxquota": "1024", "quota": "4096",
+                                             # SOGo builds per-domain user sources at container start
+                                             # (bootstrap-sogo.sh); without a restart DAV answers 403
+                                             # after nginx auth succeeds (run 48845801751).
+                                             "restart_sogo": "1"})
         self.check("P2", "add_domain", ok(r))
+        self.wait_sogo()
         gated = {p: "0" for p in GATED_PROTOCOLS}
         boxes = {
             "gated": dict(gated, force_pw_update="1"),
