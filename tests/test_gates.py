@@ -1,0 +1,110 @@
+"""Advisory go/no-go gates over run directories."""
+import datetime
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from gates import REQUIRED_DECISIONS, evaluate
+import miabmig
+import synthetic
+
+ROOT = Path(__file__).resolve().parent.parent
+NOW = datetime.datetime(2026, 12, 10, tzinfo=datetime.timezone.utc)
+
+
+def fake_run(path, files):
+    """Write a run directory whose manifest matches the given outputs."""
+    path.mkdir(parents=True)
+    outputs = {}
+    for name, payload in files.items():
+        raw = json.dumps(payload).encode()
+        (path / name).write_bytes(raw)
+        outputs[name] = hashlib.sha256(raw).hexdigest()
+    steps = [{"step": n, "result": "ok", "output": n} for n in files]
+    (path / "manifest.json").write_text(json.dumps({"steps": steps, "outputs": outputs, "inputs": {}}))
+    return path
+
+
+CLEAN = {
+    "target_inventory.json": {"endpoint_status": {"version": "ok", "domains": "ok"}},
+    "compat_report.json": {"checks": [{"check": "x", "status": "ok"}, {"check": "y", "status": "info"}]},
+    "provisioning_plan.json": {"action_counts": {"create_mailbox": {"proposed": 2, "needs_verification": 0}},
+                               "plan_blockers": []},
+    "sync_plan.json": {"status_counts": {"ready_for_review": 2}},
+}
+DECISIONS = {k: {"choice": "synthetic choice", "approved_by": "owner", "date": "2026-12-10"}
+             for k in REQUIRED_DECISIONS}
+
+
+class GateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.decisions = self.dir / "decisions.json"
+        self.decisions.write_text(json.dumps(DECISIONS))
+        self.verify = self.dir / "verify.json"
+        self.verify.write_text(json.dumps({"summary": {"verdict": "consistent_metadata"}, "details": []}))
+
+    def test_all_pass_still_needs_human(self):
+        run = fake_run(self.dir / "run", CLEAN)
+        r = evaluate(run, self.decisions, self.verify)
+        self.assertEqual({g["status"] for g in r["gates"]}, {"pass"})
+        self.assertEqual(r["overall"], "go_pending_human_approval")
+        self.assertTrue(r["human_approval_required"])
+        self.assertFalse(r["migration_ready"])
+
+    def test_missing_inputs_not_evaluated(self):
+        run = fake_run(self.dir / "run", {k: v for k, v in CLEAN.items() if k != "sync_plan.json"})
+        r = evaluate(run)
+        status = {g["gate"]: g["status"] for g in r["gates"]}
+        self.assertEqual(status["G4_sync_plan_ready"], "not_evaluated")
+        self.assertEqual(status["G5_owner_decisions_recorded"], "not_evaluated")
+        self.assertEqual(status["G6_post_sync_metadata_consistent"], "not_evaluated")
+        self.assertEqual(r["overall"], "no_go")
+
+    def test_incomplete_decisions_and_bad_verify(self):
+        partial = dict(DECISIONS, rollback_plan={"choice": "x", "approved_by": "", "date": "2026-12-10"})
+        del partial["sync_transport"]
+        self.decisions.write_text(json.dumps(partial))
+        self.verify.write_text(json.dumps({"summary": {"verdict": "mismatch"}}))
+        r = evaluate(fake_run(self.dir / "run", CLEAN), self.decisions, self.verify)
+        g = {x["gate"]: x for x in r["gates"]}
+        self.assertEqual(g["G5_owner_decisions_recorded"]["missing_or_incomplete"],
+                         ["sync_transport", "rollback_plan"])
+        self.assertEqual(g["G6_post_sync_metadata_consistent"]["status"], "fail")
+
+    def test_real_run_is_no_go(self):
+        db = synthetic.make_miab(self.dir / "users.sqlite")
+        api = synthetic.make_target(self.dir / "api")
+        run, _ = miabmig.run_all(db, api, self.dir / "runs", now=NOW)
+        r = evaluate(run, self.decisions)
+        g = {x["gate"]: x for x in r["gates"]}
+        self.assertEqual(g["G1_inventory_complete"]["status"], "pass")
+        self.assertIn("destination_only_mailboxes", g["G2_no_compatibility_blockers"]["blockers"])
+        self.assertIn("password_hash_import", g["G2_no_compatibility_blockers"]["blockers"])
+        self.assertEqual(g["G3_provisioning_plan_clean"]["status"], "fail")
+        self.assertEqual(r["overall"], "no_go")
+        text = json.dumps(r)
+        for sentinel in synthetic.SENTINELS:
+            self.assertNotIn(sentinel, text)
+
+    def test_cli_codes(self):
+        run = fake_run(self.dir / "run", CLEAN)
+        cli = lambda *a: subprocess.run([sys.executable, str(ROOT / "miabmig.py"), "gate", *map(str, a)],
+                                        capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(cli(run, "--decisions", self.decisions, "--verify-details", self.verify).returncode, 0)
+        self.assertEqual(cli(run).returncode, 1)
+        (run / "sync_plan.json").write_text("{}")
+        self.assertEqual(cli(run).returncode, 4)
+        self.assertEqual(cli(self.dir / "missing").returncode, 2)
+        self.decisions.write_text("[1, 2]")
+        self.assertEqual(cli(fake_run(self.dir / "run2", CLEAN), "--decisions", self.decisions).returncode, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

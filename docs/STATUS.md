@@ -8,6 +8,7 @@ Development authorized; production migration not authorized. No actual MIAB or m
 - `target_inventory.py` — offline aggregate mailcow inventory from saved read-only API responses (version, domains, mailboxes, aliases, alias domains). Handles `{}` as empty, absent files, malformed JSON, malformed/duplicate records and missing fields.
 - `plan.py` — offline dry-run provisioning plan (design: docs/PROVISIONING-PLAN.md): ordered, dependency-linked mailcow actions with proposed/exists_skip/conflict/needs_decision/needs_verification/blocked statuses; domain/account selection; snapshot fingerprints; private 0600 output refused inside Git worktrees; aggregate stdout. No apply step.
 - `miabmig.py` — single entry point: forwards to each tool; `run` writes all applicable read-only reports into a new private run directory (0700, files 0600, refused inside Git worktrees) with manifest.json (input fingerprints, step results, output SHA-256, headline counts); `guide` asks for inputs interactively and confirms before running.
+- `gates.py` (`miabmig gate`) + docs/RUNBOOK.md — advisory go/no-go gates G1–G6 over an integrity-checked run directory, an owner decisions file and verify_sync details; overall `no_go` or `go_pending_human_approval`, never migration_ready. Generic phased runbook template (no deployment details).
 - Credentials research (docs/CREDENTIALS.md): mailcow API cannot import hashes (verified in mailcow source); documented verify-only support for SHA512-CRYPT (SOGo compatible) implies a direct DB write path that is unsupported and not implemented; lab test design included. compat.py password check adds documentation-based scheme classes (not lab evidence).
 - `nextcloud_inventory.py` (`miabmig nextcloud`, `run --nextcloud-db`) — optional module, design in docs/NEXTCLOUD.md: read-only aggregate inventory of the MIAB Nextcloud SQLite snapshot (local vs user_external users, backend classes, apps of interest, DAV counts, share types, app passwords, 2FA providers, home bytes) and in-memory identity mapping to MIAB accounts; never selects password/token/DAV data columns. Schema checked against nextcloud/server b0651a8 and user_external 3257cb4.
 - `diff_runs.py` (`miabmig diff`) — verifies two run directories against their manifest checksums, then reports aggregate drift: changed input snapshots, check status/count changes, plan blockers added/resolved, provisioning and sync count deltas. Exit 0/1/2/4.
@@ -21,7 +22,7 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
 
 ## Evidence
 
-`python3 -m unittest discover -s tests -v`: 60/60 pass on Python 3.10.20, 3.11.18, 3.12.3 and 3.13.18 (local, synthetic). GitHub Actions "Synthetic tests" (3.10/3.12/3.13) passed for this change (run 48675204638) and for main @ 82fa590 (run 48663571744). No live compatibility evidence.
+`python3 -m unittest discover -s tests -v`: 65/65 pass on Python 3.10.20, 3.11.18, 3.12.3 and 3.13.18 (local, synthetic). GitHub Actions "Synthetic tests" (3.10/3.12/3.13) passed for this change (run 48675204638) and for main @ 82fa590 (run 48663571744). No live compatibility evidence.
 
 ## Known gaps
 
@@ -29,7 +30,7 @@ No apply step, sync execution or live API client (saved snapshots only), source-
 
 ## Next authorized task
 
-Owner review of compatibility statuses and the dry-run plan design. Owner decision needed on sync transport (docs/SYNC-PLAN.md). Owner decisions: sync transport; Nextcloud authentication path after mail move (docs/NEXTCLOUD.md). Owner decision: credential strategy (docs/CREDENTIALS.md). Next offline work: rehearsal/cutover runbook template (generic, no deployment details) tying the tools together with explicit go/no-go gates. Lab verification of plan mappings in an isolated mailcow instance before any apply step. No write operations before review of the actual target API/schema and isolated test design.
+Owner review of compatibility statuses and the dry-run plan design. Owner decision needed on sync transport (docs/SYNC-PLAN.md). Owner decisions: sync transport; Nextcloud authentication path after mail move (docs/NEXTCLOUD.md). Owner decision: credential strategy (docs/CREDENTIALS.md). Next offline work: end-to-end synthetic rehearsal test (all tools chained over one fixture set, including a clean scenario that reaches every gate except lab-only ones); code review pass. Lab verification of plan mappings in an isolated mailcow instance before any apply step. No write operations before review of the actual target API/schema and isolated test design.
 
 Reproduce: `python3 -m unittest discover -s tests -v`
 
