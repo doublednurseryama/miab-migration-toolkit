@@ -470,7 +470,9 @@ def run(lab, fetch_fields, host, base_domain):
     check("cli_sieve_import_executes", rc == 0 and out and out["result_counts"] == {"ok": 1}
           and ["rules", "ACTIVE"] in [x[:2] for x in listed] and ["vacation"] in [x[:1] for x in listed],
           rc=rc, listed=len(listed), stderr=err, result=exec_entry.get("result"), active=exec_entry.get("active"),
-          error=exec_entry.get("error"), scripts=exec_entry.get("scripts"))
+          error=exec_entry.get("error"), scripts=exec_entry.get("scripts"),
+          raw_get_edges=[(x[:20], x[-12:]) for x in [lab.dovecot("doveadm", "sieve", "get", "-u", h1, "rules",
+                                                                   check=False).stdout]])  # synthetic script
     rc, out, _ = cli(*sargs, "--execute")
     receipts = sorted((work / "sieve-receipts").glob("sieve-import-*.json"))
     last = json.loads(receipts[-1].read_text()) if receipts else {}
@@ -497,7 +499,10 @@ def run(lab, fetch_fields, host, base_domain):
     primary = subprocess.run(["ip", "-4", "route", "get", "192.0.2.1"], capture_output=True, text=True).stdout
     primary = primary.split(" src ")[1].split()[0]
     args = ["inbound-smtp-test", "--host", host, "--recipient", h2, "--recipient", f"team@{RDOM}",
-            "--expect-reject", f"nobody@{RDOM}", "--relay-probe", "probe@elsewhere.invalid"]
+            "--expect-reject", f"nobody@{RDOM}", "--relay-probe", "probe@elsewhere.invalid",
+            # A sender the target serves (Postfix exempts it from reject_unknown_sender_domain), as an
+            # outside MTA's resolvable domain would be; .invalid would get 450 at every RCPT (run 48891755720).
+            "--mail-from", f"ann@{base_domain}"]
 
     def observed(since):
         logs = lab.sh("docker", "compose", "logs", "--no-color", "--since", str(int(since) - 5), "postfix-mailcow",
@@ -531,6 +536,7 @@ def run(lab, fetch_fields, host, base_domain):
     try:
         for cmd in setup:
             subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+        time.sleep(6)  # keep the proxied probe's log lines out of this window
         since = time.time()
         r = subprocess.run(["ip", "netns", "exec", ns, sys.executable, "-B", str(ROOT / "miabmig.py"), *args,
                             "--out", str(inbound / "external.json")], capture_output=True, text=True, timeout=600)
@@ -547,8 +553,10 @@ def run(lab, fetch_fields, host, base_domain):
           unknown_rejected=sm.get("unknown_rejected"), relay_refused=sm.get("relay_refused"),
           deferred=sm.get("deferred"), stderr=lab.redact(r.stderr)[-300:])
     codes = {d["kind"]: d.get("code") for d in res.get("details", [])}
-    check("inbound_unknown_user_and_relay_refused_5xx", all(isinstance(codes.get(k), int) and 500 <= codes[k] < 600
-                                                            for k in ("expect_reject", "relay_probe")), codes=codes)
+    replies = {d["kind"]: d.get("reply") for d in res.get("details", [])}
+    check("inbound_unknown_user_5xx_and_relay_refused", isinstance(codes.get("expect_reject"), int)
+          and 500 <= codes["expect_reject"] < 600 and isinstance(codes.get("relay_probe"), int)
+          and not 200 <= codes["relay_probe"] < 300, codes=codes, replies=replies)
     ids = {d["address"]: d.get("message_id") for d in res.get("details", []) if d["kind"] == "recipient"}
     check("inbound_mail_delivered_into_mailboxes", bool(ids.get(h2)) and wait_for(lab, h2, ids[h2])
           and bool(ids.get(f"team@{RDOM}")) and wait_for(lab, h1, ids[f"team@{RDOM}"])

@@ -9,8 +9,12 @@ target's MX port (25, no authentication) and reports what the target did:
   Message-IDs are in the private `--out` file).
 - `--expect-reject`: addresses that must be refused at RCPT (unknown users).
 - `--relay-probe`: addresses in domains the target does not serve; RCPT must
-  be refused (no open relay). DATA is never sent to them: an accepted relay
+  be refused, 4xx or 5xx (no open relay; mailcow uses
+  defer_unauth_destination, a 4xx). DATA is never sent to them: an accepted relay
   RCPT is reset at once and reported as `open_relay`.
+- `--mail-from` must be in a domain with DNS, or one the target serves:
+  mailcow applies reject_unknown_sender_domain (Postfix answers 450 to every
+  RCPT otherwise).
 - STARTTLS: `--starttls required` (default), `optional` or `off`. The
   certificate is verified only with `--ca-file`; otherwise TLS is
   opportunistic, as between real mail servers, and reported unverified.
@@ -81,6 +85,11 @@ class Session:
         return c
 
 
+def _reply(msg):
+    text = msg.decode("utf-8", "replace") if isinstance(msg, bytes) else str(msg)
+    return " ".join(text.split())[:160]
+
+
 def _cls(code):
     return "accepted" if 200 <= code < 300 else "deferred" if 400 <= code < 500 else "rejected"
 
@@ -88,16 +97,16 @@ def _cls(code):
 def deliver(session, sender, rcpt):
     c = session.open()
     try:
-        code, _ = c.mail(sender)
+        code, msg = c.mail(sender)
         if _cls(code) != "accepted":
-            return {"result": f"mail_from_{_cls(code)}", "code": code}
-        code, _ = c.rcpt(rcpt)
+            return {"result": f"mail_from_{_cls(code)}", "code": code, "reply": _reply(msg)}
+        code, msg = c.rcpt(rcpt)
         if _cls(code) != "accepted":
-            return {"result": f"rcpt_{_cls(code)}", "code": code}
+            return {"result": f"rcpt_{_cls(code)}", "code": code, "reply": _reply(msg)}
         mid, text = probe_message(sender, rcpt, session.helo)
-        code, _ = c.data(text.encode())
+        code, msg = c.data(text.encode())
         return {"result": "delivered_accepted" if _cls(code) == "accepted" else f"data_{_cls(code)}",
-                "code": code, "message_id": mid}
+                "code": code, "message_id": mid, "reply": _reply(msg)}
     finally:
         try:
             c.quit()
@@ -109,12 +118,12 @@ def rcpt_only(session, sender, rcpt):
     """RCPT without DATA (reset afterwards): for unknown users and relay probes."""
     c = session.open()
     try:
-        code, _ = c.mail(sender)
+        code, msg = c.mail(sender)
         if _cls(code) != "accepted":
-            return {"result": f"mail_from_{_cls(code)}", "code": code}
-        code, _ = c.rcpt(rcpt)
+            return {"result": f"mail_from_{_cls(code)}", "code": code, "reply": _reply(msg)}
+        code, msg = c.rcpt(rcpt)
         c.rset()
-        return {"result": f"rcpt_{_cls(code)}", "code": code}
+        return {"result": f"rcpt_{_cls(code)}", "code": code, "reply": _reply(msg)}
     finally:
         try:
             c.quit()

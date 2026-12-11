@@ -38,6 +38,7 @@ from plan import PlanRefused, _inside_git_worktree
 NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
 ADDRESS = re.compile(r"[a-z0-9._%+-]{1,64}@[a-z0-9.-]{1,253}")
 MAX_SCRIPT = 256 * 1024
+HEADER = re.compile(r"\Asieve script(?:=|: |:\n|\n)")
 REDIRECT = re.compile(r"(^|[\s;{])redirect\b", re.M)
 
 
@@ -98,9 +99,8 @@ class DoveadmSieve:
         r = self._run("get", "-u", user, name)
         if r.returncode != 0:
             raise SieveRefused("sieve get failed")
-        # doveadm prints a "sieve script" header line before the content (lab run 48890493824: +14 bytes).
-        out = r.stdout
-        return out[len("sieve script\n"):] if out.startswith("sieve script\n") else out
+        # doveadm frames the content with its field name (lab run 48890493824: 113-byte script read as 127).
+        return HEADER.sub("", r.stdout, count=1)
 
     def put(self, user, name, text):
         return self._run("put", "-u", user, name, stdin=text).returncode == 0

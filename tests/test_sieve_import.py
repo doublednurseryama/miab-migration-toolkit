@@ -105,9 +105,10 @@ class SieveImportTests(unittest.TestCase):
 class DoveadmSieveTests(unittest.TestCase):
     def test_get_strips_doveadm_header(self):
         from types import SimpleNamespace
-        out = "sieve script\n" + VACATION + "\n"
-        d = si.DoveadmSieve("/nonexistent", runner=lambda *a, **k: SimpleNamespace(returncode=0, stdout=out))
-        self.assertTrue(si._same(d.get(U, "vacation"), VACATION))
+        for out in ("sieve script\n" + VACATION + "\n", "sieve script=" + VACATION + "\n",
+                    "sieve script: " + VACATION):
+            d = si.DoveadmSieve("/nonexistent", runner=lambda *a, o=out, **k: SimpleNamespace(returncode=0, stdout=o))
+            self.assertTrue(si._same(d.get(U, "vacation"), VACATION), out[:16])
         d = si.DoveadmSieve("/nonexistent", runner=lambda *a, **k: SimpleNamespace(returncode=0, stdout=VACATION))
         self.assertEqual(d.get(U, "vacation"), VACATION)
 
