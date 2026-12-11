@@ -53,6 +53,8 @@ class DovecotLabTests(unittest.TestCase):
         cls.lab.add_user("dst-fresh@one.invalid", create_maildir=False)
         cls.lab.add_user("dst-inbox@one.invalid")
         cls.lab.add_user("dst-flags@one.invalid")
+        cls.lab.add_user("src-hyb@one.invalid")
+        cls.lab.add_user("dst-hyb@one.invalid", create_maildir=False)
         cls.lab.start()
         for n in (1, 2, 3):
             cls.lab.deliver("src-alpha@one.invalid", message(n))
@@ -61,7 +63,7 @@ class DovecotLabTests(unittest.TestCase):
         cls.lab.deliver("src-bravo@one.invalid", message(5))
         cls.allow = Path(cls.tmp.name) / "allow.json"
         cls.allow.write_text(json.dumps({"expires": "2099-01-01T00:00:00+00:00",
-                                         "accounts": ["src-alpha@one.invalid"]}))
+                                         "accounts": ["src-alpha@one.invalid", "src-hyb@one.invalid"]}))
         os.chmod(cls.allow, 0o600)
 
     @classmethod
@@ -130,6 +132,32 @@ class DovecotLabTests(unittest.TestCase):
         bad = self.lab.doveadm("auth", "test", "src-alpha@one.invalid", "wrong-pass", check=False)
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
         self.assertNotEqual(bad.returncode, 0)
+
+    def test_5_hybrid_restore_preseed_then_ssh_catch_up(self):
+        import shutil
+        src = "src-hyb@one.invalid"
+        for n in (11, 12, 13):
+            self.lab.deliver(src, message(n))
+        self.lab.doveadm("flags", "add", "-u", src, "\\Seen", "mailbox", "INBOX", "uid", "1")
+        # "Restored backup": a point-in-time copy of the source Maildir (as MIAB backs up with Dovecot stopped).
+        staging = Path(self.tmp.name) / "restore" / "mail" / "mailboxes" / "one.invalid" / "src-hyb"
+        shutil.copytree(self.lab.root / "homes" / src / "Maildir", staging)
+        subprocess.run(["chown", "-R", f"{self.lab.vmail.pw_uid}:{self.lab.vmail.pw_gid}",
+                        str(Path(self.tmp.name) / "restore")], check=True)
+        os.chmod(Path(self.tmp.name) / "restore", 0o755)
+        # Preseed into never-used storage from the restored copy (backup allowed: planned, isolated).
+        r = self.lab.doveadm("backup", "-R", "-u", "dst-hyb@one.invalid", f"maildir:{staging}", check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # The live source changes after the backup point: new mail, a flag change and an expunge.
+        self.lab.deliver(src, message(14))
+        self.lab.deliver(src, message(15))
+        self.lab.doveadm("flags", "add", "-u", src, "\\Flagged", "mailbox", "INBOX", "uid", "2")
+        self.lab.doveadm("expunge", "-u", src, "mailbox", "INBOX", "uid", "3")
+        # Catch-up over the SSH-shaped transport with one-way sync.
+        self.assertEqual(self.dsync("sync", "dst-hyb@one.invalid", src).returncode, 0)
+        s = self.compare(src, "dst-hyb@one.invalid")
+        self.assertEqual((s["verdict"], s["messages_compared"], s["extra_on_target"], s["uid_changed"]),
+                         ("consistent_messages", 4, 0, 0))
 
 
 if __name__ == "__main__":

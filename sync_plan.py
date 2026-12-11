@@ -51,12 +51,38 @@ TRANSPORTS = {
         "dsync_sync_one_way": "doveadm sync -1 -R -u {ACCOUNT} maildir:{STAGING_ROOT}/{DOMAIN}/{LOCAL_PART}",
     },
 }
+# Mail restored from a verified MIAB Duplicity restore point into restricted staging OUTSIDE the
+# target's mail volumes (STORAGE_ROOT layout: mail/mailboxes/<domain>/<user>), imported through Dovecot.
+TRANSPORTS["restored-maildir"] = {
+    "dsync_backup": "doveadm backup -R -u {ACCOUNT} maildir:{RESTORE_ROOT}/mail/mailboxes/{DOMAIN}/{LOCAL_PART}",
+    "dsync_sync_one_way": "doveadm sync -1 -R -u {ACCOUNT} maildir:{RESTORE_ROOT}/mail/mailboxes/{DOMAIN}/{LOCAL_PART}",
+}
 TEMPLATES = TRANSPORTS["staged-maildir"]  # backward-compatible name
+# Migration profiles: which transport each phase uses.
+PROFILES = {
+    "ssh-dsync": {"initial": "ssh-dsync", "incremental": "ssh-dsync", "final": "ssh-dsync"},
+    "staged-maildir": {"initial": "staged-maildir", "incremental": "staged-maildir", "final": "staged-maildir"},
+    "backup-restore": {"initial": "restored-maildir", "incremental": "restored-maildir", "final": "restored-maildir"},
+    "hybrid": {"initial": "restored-maildir", "incremental": "ssh-dsync", "final": "ssh-dsync"},
+}
+PROFILE_GUARDS = {
+    "restored-maildir": [
+        "restore point chosen from a chain verified by duplicity_chain.py and a successful test restore",
+        "restore into restricted staging outside the target mail volumes; never overlay encrypted target storage",
+        "staging is read-only to the importing Dovecot and is wiped after import",
+    ],
+}
 DEFAULT_TRANSPORT = "ssh-dsync"
 READY = {"proposed", "exists_skip", "needs_verification"}
 
 
-def _phase(name, method, transport=DEFAULT_TRANSPORT, **extra):
+def _phase(name, method, profile=DEFAULT_TRANSPORT, **extra):
+    transport = PROFILES[profile][name] if profile in PROFILES else profile
+    guards = extra.pop("guard", []) + PROFILE_GUARDS.get(transport, [])
+    if transport == "restored-maildir" and name == "final":
+        guards.append("final restore point taken after the source freeze (backup-only profile)")
+    if guards:
+        extra["guard"] = guards
     return {"phase": name, "method": method, "transport": transport,
             "command_template": TRANSPORTS[transport][method],
             "template_status": "unverified",
@@ -147,8 +173,8 @@ def plan_account(user, action, tgt_mailbox, storage, sieve=None, transport=DEFAU
 
 def build_sync_plan(db, api_dir, mailboxes_root, domains=None, accounts=None, now=None, sieve_root=None,
                     transport=DEFAULT_TRANSPORT):
-    if transport not in TRANSPORTS:
-        raise ValueError("unknown transport")
+    if transport not in PROFILES:
+        raise ValueError("unknown migration profile")
     src, tgt = source_facts(db), target_facts(api_dir)
     storage = storage_facts(mailboxes_root)
     sieve = sieve_account_facts(sieve_root) if sieve_root is not None else None
@@ -210,8 +236,10 @@ def main(argv=None):
     parser.add_argument("--domain", action="append")
     parser.add_argument("--account", action="append")
     parser.add_argument("--sieve-root", type=Path, help="Optional source mail/sieve for personal script plans")
-    parser.add_argument("--transport", choices=sorted(TRANSPORTS), default=DEFAULT_TRANSPORT,
-                        help="ssh-dsync (default, native dsync over SSH) or staged-maildir (fallback)")
+    parser.add_argument("--transport", choices=sorted(PROFILES), default=DEFAULT_TRANSPORT,
+                        help="migration profile: ssh-dsync (default), staged-maildir (fallback), "
+                             "backup-restore (all phases from Duplicity restores) or hybrid "
+                             "(restore preseed, SSH catch-up)")
     args = parser.parse_args(argv)
     if not args.api_dir.is_dir():
         print("Sync plan failed: snapshot directory unavailable.", file=sys.stderr)

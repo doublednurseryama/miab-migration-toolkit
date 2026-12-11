@@ -11,6 +11,7 @@ python3 miabmig.py capture --base-url https://<mailcow host> --api-key-file /pri
 python3 miabmig.py nextcloud --db /path/to/owncloud.db [--miab-db /path/to/users.sqlite]   # optional module
 python3 miabmig.py gate /private/runs/run-B [--decisions /private/decisions.json] [--verify-details /private/verify.json]   # advisory go/no-go
 python3 miabmig.py verify-messages --source-dir /private/exports/src --target-dir /private/exports/tgt [--out /private/messages.json]
+python3 miabmig.py backup-chain --listing /private/backup-file-names.txt   # Duplicity chain from names only
 python3 miabmig.py diff /private/runs/run-A /private/runs/run-B   # aggregate drift between rehearsals
 python3 miabmig.py run --db /path/to/users.sqlite --api-dir /path/to/private/mailcow-snapshot --run-root /private/runs [--mailboxes-root ... [--sieve-root ...]]
 python3 inventory.py --db /path/to/users.sqlite [--mailboxes-root /path/to/mail/mailboxes]
@@ -43,6 +44,8 @@ The target snapshot is a private directory of saved mailcow GET responses taken 
 Snapshot consistency (`snapshot.py`) is part of every compatibility report: SQLite `quick_check`, hot journal or non-empty WAL beside the copy, the target capture window (from `capture.json` written by `miabmig capture`, otherwise file times) and source/target skew. `miabmig run --manifest-key` signs the run manifest with HMAC-SHA256 (key file at least 32 bytes, mode 0600); `diff` and `gate` with `--manifest-key` refuse unsigned or altered manifests, and always refuse run directories with missing or extra files.
 
 Integration tests against a real, isolated Dovecot 2.3 (no network protocols, synthetic accounts) run with `sudo MIAB_LAB_DOVECOT=1 python3 -m unittest tests.test_lab_dovecot -v` on a machine with `dovecot-core` and a `vmail` user, and in CI (`lab-dovecot` job). They are skipped otherwise.
+
+Backup-only and hybrid migration from MIAB's encrypted Duplicity backups is designed in [docs/BACKUP-MIGRATION.md](docs/BACKUP-MIGRATION.md) (`sync_plan.py --transport backup-restore|hybrid`); the toolkit never opens, decrypts or restores a backup.
 
 Credential handling is research only: see [docs/CREDENTIALS.md](docs/CREDENTIALS.md).
 
