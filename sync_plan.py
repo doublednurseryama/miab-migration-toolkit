@@ -78,6 +78,7 @@ PROFILES = {
     "staged-maildir": {"initial": "staged-maildir", "incremental": "staged-maildir", "final": "staged-maildir"},
     "backup-restore": {"initial": "restored-maildir", "incremental": "restored-maildir", "final": "restored-maildir"},
     "hybrid": {"initial": "restored-maildir", "incremental": "ssh-dsync", "final": "ssh-dsync"},
+    "hybrid-push": {"initial": "restored-maildir", "incremental": "ssh-dsync-push", "final": "ssh-dsync-push"},
 }
 PROFILE_GUARDS = {
     "restored-maildir": [
@@ -86,7 +87,9 @@ PROFILE_GUARDS = {
         "staging is read-only to the importing Dovecot and is wiped after import",
     ],
 }
-DEFAULT_TRANSPORT = "ssh-dsync"
+# Owner decision 2026-12-11: push is the recommended default (no change to mailcow; lab P9, run
+# 48866190809). Pull (ssh-dsync) and every other profile stay selectable with --transport.
+DEFAULT_TRANSPORT = "ssh-dsync-push"
 READY = {"proposed", "exists_skip", "needs_verification"}
 
 
@@ -215,8 +218,9 @@ def build_sync_plan(db, api_dir, mailboxes_root, domains=None, accounts=None, no
         "transport": transport,
         "notes": [
             "Dry run only: nothing here runs dsync, imapsync or any network operation.",
-            "Transport ssh-dsync runs inside the target Dovecot against a source-side forced command "
-            "(contrib/dsync_forced_command.py); staged-maildir reads a consistent read-only copy at "
+            "Transport ssh-dsync-push (default) runs on the source against a mailcow-host forced command "
+            "(contrib/dsync_forced_command.py --mailcow-dir); ssh-dsync (pull) runs inside the target "
+            "Dovecot, which needs an SSH client there; staged-maildir reads a consistent read-only copy at "
             "STAGING_ROOT. See docs/SYNC-PLAN.md.",
             "Quote every substituted value; verify templates against the installed Dovecot version.",
         ],
@@ -251,9 +255,10 @@ def main(argv=None):
     parser.add_argument("--account", action="append")
     parser.add_argument("--sieve-root", type=Path, help="Optional source mail/sieve for personal script plans")
     parser.add_argument("--transport", choices=sorted(PROFILES), default=DEFAULT_TRANSPORT,
-                        help="migration profile: ssh-dsync (default), staged-maildir (fallback), "
-                             "backup-restore (all phases from Duplicity restores) or hybrid "
-                             "(restore preseed, SSH catch-up)")
+                        help="migration profile: ssh-dsync-push (default; source pushes), ssh-dsync (pull from "
+                             "inside the target Dovecot), staged-maildir (fallback), backup-restore (all "
+                             "phases from Duplicity restores), hybrid-push or hybrid (restore preseed, "
+                             "SSH catch-up by push or pull)")
     args = parser.parse_args(argv)
     if not args.api_dir.is_dir():
         print("Sync plan failed: snapshot directory unavailable.", file=sys.stderr)

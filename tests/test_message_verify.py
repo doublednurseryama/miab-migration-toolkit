@@ -155,7 +155,10 @@ class TransportTests(unittest.TestCase):
     def test_transport_templates(self):
         from sync_plan import TRANSPORTS, _phase
         p = _phase("final", "dsync_sync_one_way")
-        self.assertEqual(p["transport"], "ssh-dsync")
+        self.assertEqual(p["transport"], "ssh-dsync-push")  # default (owner decision 2026-12-11)
+        self.assertIn("doveadm sync -1 -u {ACCOUNT} ssh", p["command_template"])
+        self.assertNotIn(" -R ", p["command_template"])
+        p = _phase("final", "dsync_sync_one_way", profile="ssh-dsync")  # pull stays selectable
         self.assertIn("doveadm sync -1 -R -u {ACCOUNT} ssh", p["command_template"])
         self.assertIn("StrictHostKeyChecking=yes", p["command_template"])
         self.assertTrue(p["command_template"].endswith("doveadm dsync-server -u {ACCOUNT}"))

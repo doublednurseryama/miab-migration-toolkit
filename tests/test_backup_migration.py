@@ -70,7 +70,8 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(hybrid["final"]["transport"], "ssh-dsync")
         final = _phase("final", "dsync_sync_one_way", "backup-restore")
         self.assertTrue(any("after the source freeze" in g for g in final["guard"]))
-        self.assertEqual(set(PROFILES), {"ssh-dsync", "ssh-dsync-push", "staged-maildir", "backup-restore", "hybrid"})
+        self.assertEqual(set(PROFILES), {"ssh-dsync", "ssh-dsync-push", "staged-maildir", "backup-restore", "hybrid",
+                                          "hybrid-push"})
 
     def test_sync_plan_with_profile(self):
         from sync_plan import build_sync_plan
