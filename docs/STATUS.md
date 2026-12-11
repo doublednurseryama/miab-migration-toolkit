@@ -1,4 +1,4 @@
-# Current status — 2026-12-10
+# Current status — 2026-12-10 (session 3)
 
 Development authorized; production migration not authorized. No actual MIAB or mailcow instance tested. No release or deployment.
 
@@ -27,16 +27,26 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
 
 ## Evidence
 
-`python3 -m unittest discover -s tests -v`: 94 tests (88 unit + 6 real-Dovecot lab) pass on Python 3.10.20, 3.11.18, 3.12.3 and 3.13.18 (local, synthetic). GitHub Actions "Synthetic tests" (3.10/3.12/3.13) passed for this change (run 48675204638) and for main @ 82fa590 (run 48663571744). No live compatibility evidence.
+- 94 tests. 88 unit tests pass on Python 3.10.20, 3.11.18, 3.12.3 and 3.13.18 (synthetic). 6 integration tests pass against a real, isolated Dovecot 2.3.21 (`sudo MIAB_LAB_DOVECOT=1 python3 -m unittest tests.test_lab_dovecot -v`).
+- GitHub Actions: unit tests on 3.10/3.12/3.13, a packaging smoke test, and the `lab-dovecot` job on Ubuntu 24.04 (Dovecot 2.3).
+- No live MIAB, mailcow or Nextcloud evidence. No production access and no real data.
 
 ## Known gaps
 
-No apply step, sync execution or live API client (saved snapshots only), source-version discovery, Sieve import, app passwords, Nextcloud migration, SSO, password import, provisioning or mailbox sync.  Domain-alias handling of mailcow's alias-domain semantics (same local part) vs MIAB `@a -> @b` is assumed equivalent but unverified. Status thresholds are conservative proposals for review.
+- No apply step, no sync execution, and no live API client beyond read-only `capture`. No Sieve import execution and no Nextcloud migration.
+- Not yet lab-tested on mailcow: MySQL passdb hash verification, SOGo, `force_pw_update` and protocol gating, `add/mailbox` field behaviour, alias-domain equivalence with MIAB `@a -> @b`, and the dsync container wrapper. `VERIFIED_IMPORT_SCHEMES` stays empty until then.
+- Real MIAB and mailcow versions and environment are not yet discovered.
+- Status thresholds (capture window 300 s, skew 900 s, near-quota 90 %) are proposals for review.
 
 ## Next authorized task
 
-Owner review of compatibility statuses and the dry-run plan design. Owner decision needed on sync transport (docs/SYNC-PLAN.md). Owner decisions: sync transport; Nextcloud authentication path after mail move (docs/NEXTCLOUD.md). Owner decision: credential strategy (docs/CREDENTIALS.md). End-to-end synthetic rehearsal test chains every tool: a clean scenario passes all gates except G2, which stays `unknown` on password_hash_import until lab evidence exists. Next work needs owner input (decisions above) or an isolated lab; offline candidate: per-domain DNS record expectations report (private, operator-supplied target host names). Lab verification of plan mappings in an isolated mailcow instance before any apply step. No write operations before review of the actual target API/schema and isolated test design.
+1. Owner review of consolidated PR #13 (supersedes #2–#12); merge only with explicit approval.
+2. Owner decisions (recorded for gate G5): sync profile (`ssh-dsync` / `hybrid` / `backup-restore` / `staged-maildir`), credential strategy, Nextcloud authentication path, rollback plan, and backup restore verification.
+3. With approval: an isolated mailcow lab at the planned version, synthetic accounts only. Verify the credential lab test (docs/CREDENTIALS.md), `force_pw_update` and protocol gating, the dsync container wrapper and SSH forced command, the API field semantics, and a test restore from a synthetic Duplicity chain. Record the results, then update `VERIFIED_IMPORT_SCHEMES` with a citation.
+4. Version and environment discovery on the real servers only with explicit approval (read-only).
+
+No write operations against real systems before the lab results are reviewed.
 
 Reproduce: `python3 -m unittest discover -s tests -v`
 
-Provenance: AI-assisted implementation under human direction. Session 2026-12-10 (second): Claude Opus 5.5 (claude-opus-5-5); reasoning effort not exposed in the environment.
+Provenance: AI-assisted implementation under human direction. Sessions 2026-12-10 (second and third): Claude Opus 5.5 (claude-opus-5-5); reasoning effort not exposed in the environment.
