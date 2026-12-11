@@ -72,6 +72,8 @@ results only. Needs root (Docker), git, Duplicity and GnuPG. Never point it
 at real hosts or data.
 """
 import argparse
+import socket
+import base64
 import email.utils
 import http.cookiejar
 import imaplib
@@ -107,6 +109,29 @@ import hash_import  # noqa: E402
 
 HOST = "mail.lab.test"
 DOMAIN = "lab.test"
+FETCH_FIELDS = "mailbox uid guid size.virtual flags hdr.message-id"
+
+
+def sieve_capabilities(stream):
+    """Read the quoted capability lines and terminal status of the lab server."""
+    capabilities = {}
+    for _ in range(32):
+        line = stream.readline(4097)
+        if re.fullmatch(rb'OK(?: "[^"\r\n]*")?\r\n', line, re.I):
+            return capabilities
+        match = re.fullmatch(rb'"([A-Z0-9-]+)"(?: "([^"\r\n]*)")?\r\n', line, re.I)
+        if not match or len(line) > 4096:
+            break
+        capabilities[match[1].upper()] = (match[2] or b"").upper().split()
+    raise ValueError("invalid ManageSieve capabilities")
+
+
+def sieve_auth_outcome(line):
+    if len(line) <= 4096 and re.fullmatch(rb'OK(?: "[^"\r\n]*")?\r\n', line, re.I):
+        return "ok", "authentication accepted"
+    if re.fullmatch(rb'NO "(?:Authentication|Authorization) failed\.?"\r\n', line, re.I):
+        return "refused", "authentication denied"
+    return "error", "unexpected authentication reply"
 FETCH_FIELDS = "mailbox uid guid size.virtual flags hdr.message-id"
 
 
@@ -485,37 +510,24 @@ class Lab:
         return "error", detail
 
     def sieve(self, user, password):
-        """ManageSieve (RFC 5804) on 4190: STARTTLS, then AUTHENTICATE PLAIN."""
-        import base64
-        import socket
-
-        def answer(f):
-            while True:
-                line = f.readline()
-                if not line:
-                    raise OSError("connection closed")
-                if line[:2] in (b"OK", b"NO") or line[:3] == b"BYE":
-                    return line.strip()
+        """Authenticate only after STARTTLS verifies the disposable lab's certificate."""
         try:
-            raw = socket.create_connection(("127.0.0.1", 4190), timeout=20)
-            answer(raw.makefile("rb"))
-            raw.sendall(b"STARTTLS\r\n")
-            if not answer(raw.makefile("rb")).startswith(b"OK"):
-                return "error", "starttls refused"
-            tls = self._loose().wrap_socket(raw, server_hostname=HOST)
-            f = tls.makefile("rb")
-            answer(f)  # capabilities are sent again after STARTTLS
-            token = base64.b64encode(b"\0" + user.encode() + b"\0" + password.encode())
-            tls.sendall(b'AUTHENTICATE "PLAIN" "' + token + b'"\r\n')
-            last = answer(f)
-            if last.startswith(b"OK"):
-                tls.sendall(b"LOGOUT\r\n")
-                tls.close()
-                return "ok", ""
-            tls.close()
-            return ("refused" if last.startswith(b"NO") else "error"), last[:120].decode("ascii", "replace")
-        except (OSError, ssl.SSLError) as e:
-            return "error", f"{type(e).__name__}: {e}"[:200]
+            with socket.create_connection(("127.0.0.1", 4190), timeout=20) as plain:
+                with plain.makefile("rb") as stream:
+                    if b"STARTTLS" not in sieve_capabilities(stream):
+                        return "error", "STARTTLS unavailable"
+                    plain.sendall(b"STARTTLS\r\n")
+                    if sieve_auth_outcome(stream.readline(4097))[0] != "ok":
+                        return "error", "STARTTLS rejected"
+                with self.tls().wrap_socket(plain, server_hostname=HOST) as secure:
+                    with secure.makefile("rb") as stream:
+                        if b"PLAIN" not in sieve_capabilities(stream).get(b"SASL", []):
+                            return "error", "SASL PLAIN unavailable after TLS"
+                        auth = base64.b64encode(f"\0{user}\0{password}".encode())
+                        secure.sendall(b'AUTHENTICATE "PLAIN" "' + auth + b'"\r\n')
+                        return sieve_auth_outcome(stream.readline(4097))
+        except (OSError, ValueError) as exc:
+            return "error", type(exc).__name__
 
     def eas(self, user, password):
         """ActiveSync OPTIONS through nginx auth_request (sogo-auth.php, service EAS)."""
