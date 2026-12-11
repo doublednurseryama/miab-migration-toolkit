@@ -70,7 +70,10 @@ def evaluate(plan, mailboxes, changed_after=None):
             else:
                 changed = changed_at is not None
             flags = [str(attrs.get(p, "")) == "1" for p in protos]
-            if forced:
+            values = [str(attrs.get(p, "")) for p in protos] + [str(attrs.get("force_pw_update", ""))]
+            if any(v not in ("0", "1") for v in values):
+                state = "needs_review"  # strict: never read an unknown value as "off"
+            elif forced:
                 state = "needs_review" if any(flags) else "pending_change"
             elif not changed:
                 state = "needs_review"

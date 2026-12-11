@@ -2,7 +2,8 @@
 
 Subcommands forward to the individual tools:
   inventory, target, storage, compat, plan, sync-plan, verify, verify-messages, diff, nextcloud, gate, capture,
-  backup-chain, discover, restore-stage, gate-status
+  backup-chain, discover, restore-stage, gate-status,
+  access-restore
 plus:
   run    run every applicable read-only step into a new private run directory
   guide  ask for the inputs interactively, confirm, then do `run`
@@ -21,6 +22,7 @@ from pathlib import Path
 import sqlite3
 import sys
 
+import access_restore
 import capture_target
 import compat
 import credential_gate
@@ -48,6 +50,7 @@ FORWARD = {
     "capture": capture_target.main, "verify-messages": message_verify.main,
     "backup-chain": duplicity_chain.main, "discover": discover.main,
     "restore-stage": restore_stage.main, "gate-status": credential_gate.main,
+    "access-restore": access_restore.main,
 }
 
 

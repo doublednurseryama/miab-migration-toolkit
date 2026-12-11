@@ -52,6 +52,14 @@ class CredentialGateTests(unittest.TestCase):
         for sentinel in synthetic.SENTINELS:
             self.assertNotIn(sentinel, text)
 
+    def test_unknown_values_need_review(self):
+        odd = [mbox("bravo@one.invalid", force_pw_update="0", passwd_update="2026-12-12 09:00:00",
+                    **dict(ALL0, eas_access="true"))]
+        _, details = credential_gate.evaluate(PLAN, odd)
+        self.assertEqual([d["state"] for d in details if d["object"].startswith("bravo")], ["needs_review"])
+        _, details = credential_gate.evaluate(PLAN, [mbox("bravo@one.invalid", **ALL0)])
+        self.assertEqual([d["state"] for d in details if d["object"].startswith("bravo")], ["needs_review"])
+
     def test_changed_after(self):
         summary, _ = credential_gate.evaluate(PLAN, CAPTURE, changed_after="2026-12-13T00:00:00")
         self.assertEqual(summary["state_counts"].get("release_candidate"), None)
