@@ -206,10 +206,16 @@ def run(lab, fetch_fields, host, base_domain):
             src.deliver(u, message(f"{u.split('@')[0]}-{n}"))
         src.deliver(u, message(f"{u.split('@')[0]}-sent"), folder="Sent")
         src.doveadm("flags", "add", "-u", u, "\\Seen \\Flagged", "mailbox", "INBOX", "uid", "1")
-    big = 400
-    for n in range(big):  # large enough that an initial copy can be interrupted
-        src.deliver(h2, message(f"h2-{n}", size=48000))
-    check("source_ready", len(src.export(h2).splitlines()) == big)
+    # Large enough that an initial copy can be interrupted (run 48878893116: 400 x 48 KB finished in
+    # under 1.5 s). Written straight into the Maildir, then indexed by Dovecot.
+    big = 1500
+    cur = src._home(h2) / "cur"
+    for n in range(big):
+        data = message(f"h2-{n}", size=48000)
+        (cur / f"{1700000000 + n}.M{n}P1.rehearsal,S={len(data)}:2,").write_bytes(data)
+    subprocess.run(["chown", "-R", f"{src.vmail.pw_uid}:{src.vmail.pw_gid}", str(cur)], check=True)
+    src.doveadm("force-resync", "-u", h2, "INBOX")
+    check("source_ready", count(src.export(h2)) == big, messages=count(src.export(h2)))
 
     def capture(name):
         cap = work / name
@@ -234,7 +240,7 @@ def run(lab, fetch_fields, host, base_domain):
     check("plan_humans_gated_and_webmail_locked", all(
         st[("create_mailbox", u)]["params"].get("protocol_gate") and st[("create_mailbox", u)]["params"]["sogo_access"] == 0
         for u in (h1, h2)))
-    sync = sync_plan.build_sync_plan(db, cap0, src.mailboxes, domains=[RDOM])
+    sync = sync_plan.build_sync_plan(db, cap0, src.mailboxes, domains=[RDOM], policy=pol, inputs=inputs)
     items = {i["account"]: i for i in sync["accounts"]}
     check("sync_plan_default_push_and_initial_backup", sync["transport"] == "ssh-dsync-push" and all(
         items[u]["phases"][0]["method"] == "dsync_backup" and items[u]["phases"][0]["transport"] == "ssh-dsync-push"
@@ -282,17 +288,21 @@ def run(lab, fetch_fields, host, base_domain):
 
         # Recovery A: initial copy killed mid-transfer, then the incremental template.
         argv = rig.render(items[h2]["phases"][0]["command_template"], h2)
+        stored = vmail_counter(lab, RDOM, "h2")
         proc = subprocess.Popen([argv[0], "-c", str(src.conf)] + argv[1:], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        time.sleep(1.5)
+        end = time.time() + 120
+        while proc.poll() is None and time.time() < end and stored() < 50:  # kill once copying is under way
+            time.sleep(0.05)
         killed = proc.poll() is None
         if killed:
             os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
-        partial = len(target(h2).splitlines())
+        partial = count(target(h2))
         interrupted = killed and partial < big
         lab.report.setdefault("notes", []).append(
-            f"P13 interruption: killed={killed} target_messages_after_kill={partial}/{big}")
+            f"P13 interruption: killed={killed} stored_files_at_kill={stored()} "
+            f"target_messages_after_kill={partial}/{big}")
         if not interrupted:
             lab.report.setdefault("skipped", []).append(
                 {"phase": PHASE, "check": "interrupted_initial_copy_resumes",
@@ -305,7 +315,7 @@ def run(lab, fetch_fields, host, base_domain):
         sm = compare(h2)
         if interrupted:
             check("interrupted_initial_copy_resumes", r.returncode == 0 and sm["verdict"] == "consistent_messages"
-                  and sm["messages_compared"] == big and len(target(h2).splitlines()) == big,
+                  and sm["messages_compared"] == big and count(target(h2)) == big,
                   rc=r.returncode, verdict=sm["verdict"], partial_before=partial,
                   **{k: sm.get(k, 0) for k in ("missing_on_target", "uid_changed", "extra_on_target")})
         else:
@@ -382,6 +392,30 @@ def run(lab, fetch_fields, host, base_domain):
         refused = True
     check("send_as_alias_with_permitted_senders_refused_for_destination", refused)
     shutil.rmtree(srcroot, ignore_errors=True)
+
+
+def count(tsv):
+    """Messages in a doveadm -f tab export (the first line is the header)."""
+    return sum(1 for line in tsv.splitlines() if line.strip() and not line.startswith("mailbox\t"))
+
+
+def vmail_counter(lab, domain, local):
+    """Callable counting mail files mailcow has stored for one mailbox, read from the host side of the
+    vmail volume (mail_crypt-encrypted; only file names are counted)."""
+    r = lab.sh("docker", "volume", "ls", "-q", "--filter", "name=vmail-vol-1", check=False)
+    names = [n for n in r.stdout.split() if n.endswith("vmail-vol-1")]
+    if not names:
+        return lambda: 0
+    mount = lab.sh("docker", "volume", "inspect", "-f", "{{.Mountpoint}}", names[0]).stdout.strip()
+    base = Path(mount) / domain / local
+
+    def stored():
+        n = 0
+        for dirpath, _, files in os.walk(base):
+            if os.path.basename(dirpath) in ("cur", "new"):
+                n += len(files)
+        return n
+    return stored
 
 
 def submit(lab, user, password, rcpts, tag, sender=None):
