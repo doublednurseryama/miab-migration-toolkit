@@ -144,7 +144,9 @@ class Lab:
         conf = (self.mc / "mailcow.conf").read_text()
         for key, value in {"SKIP_LETS_ENCRYPT": "y", "SKIP_IP_CHECK": "y", "SKIP_HTTP_VERIFICATION": "y",
                            "SKIP_FTS": "y", "SKIP_OLEFY": "y", "API_KEY": self.api_key,
-                           "API_ALLOW_FROM": "0.0.0.0/0,::/0", "ENABLE_IPV6": "false"}.items():
+                           "API_ALLOW_FROM": "0.0.0.0/0,::/0", "ENABLE_IPV6": "false",
+                           # run 48844378464: unbound's healthcheck (external DNS) failed on the runner
+                           "SKIP_UNBOUND_HEALTHCHECK": "y"}.items():
             conf = re.sub(rf"^#?\s*{key}=.*$", f"{key}={value}", conf, flags=re.M) if re.search(
                 rf"^#?\s*{key}=", conf, re.M) else conf + f"\n{key}={value}\n"
         (self.mc / "mailcow.conf").write_text(conf)
@@ -154,7 +156,12 @@ class Lab:
             with hosts.open("a") as f:
                 f.write(f"\n127.0.0.1 {HOST}\n")
         self.compose("pull", "-q")
-        self.compose("up", "-d")
+        try:
+            self.compose("up", "-d")
+        except LabCommandError as first:  # transient container health failures: one retry, both recorded
+            self.check("P1", "compose_up_first_attempt", False, message=self.redact(str(first))[-600:])
+            time.sleep(30)
+            self.compose("up", "-d")
         self.ca = self.mc / "data" / "assets" / "ssl" / "cert.pem"
         deadline = time.time() + 900
         while time.time() < deadline:
