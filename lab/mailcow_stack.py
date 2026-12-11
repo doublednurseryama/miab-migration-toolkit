@@ -55,6 +55,13 @@ mail.lab.test (127.0.0.1 via /etc/hosts), then proves end to end:
       policy's flags (sogo_access=0) gets no webmail redirect after its
       forced change; the SOGo SSO outcome is measured and recorded; gate-status
       proposes sogo_access with the protocols; access-restore releases it
+  P12 (phase key "C") access-control semantics that suspension tooling relies
+      on: a protocol_access list switches unlisted protocols (EAS, DAV) off
+      and DAV/EAS then fail; explicit single fields change only themselves;
+      active is tri-state (2: login refused, mail accepted), kept when
+      omitted, activated when sent as 1; after suspension a cached IMAP
+      login keeps working until the auth cache is flushed, while DAV/EAS
+      (no Dovecot cache) are refused at once
 
 Every password is random per run and never printed. The report (JSON) has
 results only. Needs root (Docker), git, Duplicity and GnuPG. Never point it
@@ -1277,11 +1284,86 @@ def _p11(lab):
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _p12(lab):
+    """P12 mailcow access-control semantics that account-suspension tooling depends on (synthetic)."""
+    u, pw = f"acl@{DOMAIN}", lab.pw["later_g"]
+    allp = {p: "1" for p in GATED_PROTOCOLS}
+    r = lab.post("/api/v1/add/mailbox", dict({"local_part": "acl", "domain": DOMAIN, "name": "Lab acl", "quota": "512",
+                                              "password": pw, "password2": pw, "active": "1",
+                                              "force_pw_update": "0", "sogo_access": "1"}, **allp))
+    lab.check("P12", "add_mailbox_all_flags_on", isinstance(r, list) and r and r[0].get("type") == "success")
+    api = lab.api()
+
+    def flags():
+        st, _ = api.mailbox(u)
+        return st
+
+    def edit(attr):
+        r = lab.post("/api/v1/edit/mailbox", {"items": [u], "attr": attr})
+        entries = r if isinstance(r, list) else [r]
+        return all(isinstance(e, dict) and e.get("type") == "success" for e in entries)
+    lab.expect("P12", "baseline_dav_ok", lab.dav, u, pw, "ok")
+    lab.expect("P12", "baseline_eas_ok", lab.eas, u, pw, "ok")
+
+    # (a) protocol_access is a complete list: protocols missing from it are switched off.
+    ok = edit({"protocol_access": ["imap", "pop3", "smtp", "sieve"]})
+    st = flags()
+    lab.check("P12", "protocol_access_list_turns_off_unlisted_eas_dav", ok and st["eas_access"] == "0"
+              and st["dav_access"] == "0" and all(st[f"{p}_access"] == "1" for p in ("imap", "pop3", "smtp", "sieve"))
+              and st["sogo_access"] == "1", **{k: st[k] for k in ("eas_access", "dav_access")})
+    lab.expect("P12", "after_protocol_access_list_dav_refused", lab.dav, u, pw, "refused")
+    lab.expect("P12", "after_protocol_access_list_eas_refused", lab.eas, u, pw, "refused")
+    ok = edit({"eas_access": "1", "dav_access": "1"})
+    st = flags()
+    lab.check("P12", "explicit_single_fields_change_only_named_flags", ok and all(st[p] == "1" for p in GATED_PROTOCOLS)
+              and st["sogo_access"] == "1")
+    lab.expect("P12", "after_single_fields_dav_ok", lab.dav, u, pw, "ok")
+
+    # (b) active is tri-state; omitted, it is kept; sent as 1, it activates a login-disabled mailbox.
+    ok = edit({"active": "2"})
+    lab.check("P12", "active_2_set", ok and flags()["active"] == "2")
+    lab.flush_auth_cache()
+    lab.expect("P12", "active_2_imap_login_refused", lab.imap, u, pw, "refused")
+    mid = f"<p12-{secrets.token_hex(4)}@synth.invalid>"
+    try:
+        with smtplib.SMTP("127.0.0.1", 587, timeout=30) as c:
+            c.starttls(context=lab._loose())
+            c.login(f"ann@{DOMAIN}", lab.pw["alias"])
+            c.sendmail(f"ann@{DOMAIN}", [u], f"From: ann@{DOMAIN}\r\nTo: {u}\r\nSubject: p12\r\n"
+                       f"Message-ID: {mid}\r\nDate: {email.utils.formatdate()}\r\n\r\nbody\r\n")
+        sent = True
+    except (smtplib.SMTPException, OSError):
+        sent = False
+    end, got = time.time() + 90, False
+    while sent and time.time() < end and not got:
+        got = mid in lab.dovecot("doveadm", "-f", "tab", "fetch", "-u", u, "hdr.message-id", "all", check=False).stdout
+        time.sleep(0 if got else 3)
+    lab.check("P12", "active_2_mail_still_accepted", sent and got)
+    ok = edit({"imap_access": "1"})
+    lab.check("P12", "edit_without_active_keeps_2", ok and flags()["active"] == "2")
+    ok = edit({"active": "1"})
+    lab.check("P12", "sending_active_1_activates_login_disabled_mailbox", ok and flags()["active"] == "1")
+    lab.flush_auth_cache()
+    lab.expect("P12", "after_active_1_imap_ok", lab.imap, u, pw, "ok")
+
+    # (c) a cached successful login outlives a suspension until the auth cache is flushed.
+    lab.expect("P12", "cache_warm_imap_ok", lab.imap, u, pw, "ok")
+    ok = edit({p: "0" for p in GATED_PROTOCOLS})
+    lab.dovecot("doveadm", "kick", u, check=False)
+    lab.check("P12", "suspended_flags_read_back", ok and all(flags()[p] == "0" for p in GATED_PROTOCOLS))
+    lab.expect("P12", "suspended_without_flush_cached_imap_still_ok", lab.imap, u, pw, "ok")
+    lab.expect("P12", "suspended_without_flush_uncached_service_pop3_refused", lab.pop3, u, pw, "refused")
+    lab.dovecot("doveadm", "auth", "cache", "flush", u, check=False)
+    lab.expect("P12", "suspended_after_flush_imap_refused", lab.imap, u, pw, "refused")
+    lab.expect("P12", "suspended_dav_refused_no_dovecot_cache", lab.dav, u, pw, "refused")
+    lab.expect("P12", "suspended_eas_refused_no_dovecot_cache", lab.eas, u, pw, "refused")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--workdir", required=True, type=Path)
     parser.add_argument("--report", required=True, type=Path)
-    parser.add_argument("--phases", default="123456789AB")
+    parser.add_argument("--phases", default="123456789ABC")
     args = parser.parse_args(argv)
     if os.geteuid() != 0:
         print("Run as root on a disposable runner or VM.", file=sys.stderr)
@@ -1290,7 +1372,7 @@ def main(argv=None):
     lab = Lab(args.workdir, report)
     steps = {"1": lab.up, "2": lab.provision, "3": lab.preserve_hashes, "4": lab.login_matrix,
              "5": lab.forced_change, "6": lab.release, "7": lab.backup_import,
-             "8": lambda: _p8(lab), "9": lambda: _p9(lab), "A": lambda: _p10(lab), "B": lambda: _p11(lab)}
+             "8": lambda: _p8(lab), "9": lambda: _p9(lab), "A": lambda: _p10(lab), "B": lambda: _p11(lab), "C": lambda: _p12(lab)}
     try:
         for p in args.phases:
             if steps[p]() is False and p == "1":
