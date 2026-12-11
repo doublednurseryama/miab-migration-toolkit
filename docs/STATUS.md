@@ -10,6 +10,7 @@ Development is limited to source review and isolated synthetic tests. Production
 | --- | ---: | ---: | ---: | ---: |
 | `40871b0c05d2c863b127d75b487aabc218accc0b` | 125 | 0 | 12 | 0 |
 | `ccc05a4cd3ebe069765e143d33e58af2703d800c` | 142 | 0 | 12 | 0 |
+| `feat/alias-domain-equivalence` (alias-domain change, before commit) | 143 | 0 | 12 | 0 |
 
 Both runs used Linux x86_64, Python 3.13.5 and `python3 -m unittest discover -s tests -v`. Skips were seven opt-in Dovecot and five opt-in Duplicity tests per run. An initial sandbox run exited 1 (7 failures, 20 errors, 12 skips). The sandbox supplied a `/tmp/.git` marker that triggered the private-output guard. The controlled reruns used host temporary storage and exercised the guards without source changes.
 
@@ -21,7 +22,7 @@ Both runs used Linux x86_64, Python 3.13.5 and `python3 -m unittest discover -s 
 
 1. Review [PR #16](https://github.com/doublednurseryama/miab-migration-toolkit/pull/16) and stacked [PR #17](https://github.com/doublednurseryama/miab-migration-toolkit/pull/17) at the credential lifecycle checkpoint. Owner review is the next action before extending the stack.
 2. The first proposed follow-up is a synthetic ManageSieve authentication probe for preserved, gated, changed and rolled-back credentials. EAS and SOGo web SSO also need dedicated checks. Existing DAV runs cover a different path from SOGo web SSO.
-3. The isolated Dovecot tests exercise the forced-command wrapper and hybrid catch-up. The real SSH transport into that wrapper and alias-domain equivalence still need isolated coverage. Production migration integrity and recovery remain unverified.
+3. The isolated Dovecot tests exercise the forced-command wrapper and hybrid catch-up. The real SSH transport into that wrapper still needs isolated coverage. The offline alias-domain checks now require the expected destination and an explicit active state, with regression coverage for disabled, missing and invalid states. Isolated mailcow routing equivalence and production migration integrity and recovery remain unverified.
 4. Runbook owner decisions remain open for sync profile, credential strategy, Nextcloud authentication, rollback and backup restore verification.
 
 Continuity is provisionally Git-backed. Governing Living Handoff main was verified at `a841a9eb2cc6bce688d11ef9ec11fc16c8006978`. Canonical journal reconciliation is pending upon recovery of the verified project journal. Session attribution is OpenAI Codex (GPT-6). Configured reasoning effort was unavailable.

@@ -20,6 +20,11 @@ ENDPOINTS = {
     "aliases": "alias_all.json",          # GET /api/v1/get/alias/all
     "alias_domains": "alias_domain_all.json",  # GET /api/v1/get/alias-domain/all
 }
+
+
+def alias_domain_matches(record, target_domain):
+    """Compare against the active alias domain proposed by the planner."""
+    return record.get("target_domain") == target_domain and record.get("active") == 1
 VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,39}$")
 ACTIVE_LABELS = {0: "inactive", 1: "active", 2: "login_disabled"}
 MAX_BYTES = 64 * 1024 * 1024
