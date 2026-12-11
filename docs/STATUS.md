@@ -1,8 +1,34 @@
-# Current status — 2026-12-11 (session 4, after the consolidated merge)
+# Current status — 2026-12-11 credential review checkpoint
 
-Authoritative baseline: `main` at eb3fb4c (merge of PR #13, which consolidated PRs #2–#12 and the assessment follow-up with all original commits). Regression on that commit: 117 tests, 106 unit tests pass on Python 3.10–3.14; GitHub Actions green. This branch (PR #14): 137 tests (125 unit; 7 Dovecot and 5 Duplicity lab tests pass in CI) and the isolated mailcow lab, 37/37 (docs/MAILCOW-LAB.md). Feature branches are kept until the baseline is verified.
+GitHub `main` and the clean starting checkout both resolved to `40871b0c05d2c863b127d75b487aabc218accc0b`. PR #13 consolidated the original implementation branches, #15 added the lab workflows, and #14 merged the initial credential-path lab and access-restore. PRs #16 and #17 are open and stacked. Hash import is at `1abdad138bad68b69920227c980f99319088da64` (one commit ahead of main). Rollback is at `ccc05a4cd3ebe069765e143d33e58af2703d800c` (four ahead of main, zero behind). This local review branch is based on the rollback tip.
 
-Development authorized; production migration not authorized. Tested only against a throwaway synthetic mailcow; no actual MIAB or production mailcow instance tested. No release or deployment.
+Development is limited to source review and isolated synthetic tests. Production discovery, migration, deployment, pushes and merges require separate authorization.
+
+## Current verification
+
+| Source | Local pass | Failure / error | Skipped | Exit |
+| --- | ---: | ---: | ---: | ---: |
+| `40871b0c05d2c863b127d75b487aabc218accc0b` | 125 | 0 | 12 | 0 |
+| `ccc05a4cd3ebe069765e143d33e58af2703d800c` | 142 | 0 | 12 | 0 |
+
+Both runs used Linux x86_64, Python 3.13.5 and `python3 -m unittest discover -s tests -v`. Skips were seven opt-in Dovecot and five opt-in Duplicity tests per run. An initial sandbox run exited 1 (7 failures, 20 errors, 12 skips). The sandbox supplied a `/tmp/.git` marker that triggered the private-output guard. The controlled reruns used host temporary storage and exercised the guards without source changes.
+
+- Main's [synthetic CI run](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/48853438534) and the rollback tip's [synthetic CI run](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/48857836020) succeeded. The pinned workflow requires the Dovecot/Duplicity job to pass without skips.
+- GitHub shows successful isolated mailcow runs for [hash import](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/48854544016) at `1abdad1` and [rollback](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/48857004856) at `1936dcb`. The branch records 45/45 and 70/70 respectively in [MAILCOW-LAB.md](MAILCOW-LAB.md). Rollback evidence includes password rewrite on UI change, preservation on login, cache flush, session kick and interrupted-run recovery over the four exercised protocols. The subsequent `ccc05a4` commit changes only documentation.
+- Integration runs were reviewed through GitHub CI. The mailcow workflow uses a disposable Ubuntu runner and modifies host configuration while starting a pinned Docker stack. The local host was used only for synthetic regression tests.
+
+## Open work and owner checkpoint
+
+1. Review [PR #16](https://github.com/doublednurseryama/miab-migration-toolkit/pull/16) and stacked [PR #17](https://github.com/doublednurseryama/miab-migration-toolkit/pull/17) at the credential lifecycle checkpoint. Owner review is the next action before extending the stack.
+2. The first proposed follow-up is a synthetic ManageSieve authentication probe for preserved, gated, changed and rolled-back credentials. EAS and SOGo web SSO also need dedicated checks. Existing DAV runs cover a different path from SOGo web SSO.
+3. The isolated Dovecot tests exercise the forced-command wrapper and hybrid catch-up. The real SSH transport into that wrapper and alias-domain equivalence still need isolated coverage. Production migration integrity and recovery remain unverified.
+4. Runbook owner decisions remain open for sync profile, credential strategy, Nextcloud authentication, rollback and backup restore verification.
+
+Continuity is provisionally Git-backed. Governing Living Handoff main was verified at `a841a9eb2cc6bce688d11ef9ec11fc16c8006978`. Canonical journal reconciliation is pending upon recovery of the verified project journal. Session attribution is OpenAI Codex (GPT-6). Configured reasoning effort was unavailable.
+
+## Historical implementation and evidence
+
+The following entries describe earlier milestones. The current verification and next actions above supersede historical test counts and scope statements.
 
 ## Implemented (synthetic evidence only)
 
@@ -42,23 +68,5 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
 - Guarded hash import (`hash_import.py`, `miabmig hash-import`, lab only; docs/CREDENTIALS.md): plan-selected, strict pattern, all-or-nothing preflight, compare-and-swap write with read-back, auth-cache flush, no secrets on command lines or in receipts. The mailcow lab's P3 now uses it.
 - Planner: every `create_domain` carries `restart_sogo: 1` (required for DAV/EAS; README).
 - Rollback and interruption recovery (`hash-import --rollback`; docs/CREDENTIALS.md): source hash and planned gate restored in one compare-and-swap, read-back, cache flush and session kick; interrupted runs flush and record, killed runs are detected and the next run flushes first and resumes. `gate-status` now requires `--changed-after` (mailcow sets `passwd_update` at creation). Lab P8 covers hash conversion, the pre-hashed API method, measured cache masking, rollback and interruption.
-
-## Known gaps
-
-- No apply step, no sync execution, and no live API client beyond read-only `capture`. No Sieve import execution and no Nextcloud migration.
-- Isolated mailcow lab passed 37/37 (CI run 48846462031, docs/MAILCOW-LAB.md): preserved SHA512-CRYPT hashes over IMAP, POP3, SMTP and DAV; six-flag gating; forced change in the UI; `gate-status` and `access-restore`; shared mailbox; and the complete backup-assisted import with mail_crypt. `VERIFIED_IMPORT_SCHEMES` = {SHA512-CRYPT}. Not yet lab-tested: a toolkit hash-import step, rollback, hash rewrite after a change, ManageSieve, EAS, SOGo web login, alias-domain equivalence and the dsync wrapper over SSH.
-- Real MIAB and mailcow versions and environment are not yet discovered: `miabmig discover` is ready but has run only on synthetic trees.
-- Status thresholds (capture window 300 s, skew 900 s, near-quota 90 %) are proposals for review.
-
-## Next authorized task
-
-1. Done: isolated mailcow integration lab, 37/37 (docs/MAILCOW-LAB.md). Next lab additions: rollback, hash rewrite after a change, ManageSieve, EAS, SOGo web login, and the dsync wrapper over SSH.
-2. Done: CI runs the Duplicity lab and Python 3.14 (PR #15).
-3. Owner decisions (gate G5): sync profile, credential strategy, Nextcloud authentication path, rollback plan, backup restore verification.
-4. Read-only `miabmig discover` on the real servers only with explicit approval.
-
-No write operations against real systems before the lab results are reviewed.
-
-Reproduce: `python3 -m unittest discover -s tests -v`
 
 Provenance: AI-assisted implementation under human direction. Sessions 2026-12-10 (second and third): Claude Opus 5.5 (claude-opus-5-5); reasoning effort not exposed in the environment.
