@@ -98,7 +98,9 @@ class DoveadmSieve:
         r = self._run("get", "-u", user, name)
         if r.returncode != 0:
             raise SieveRefused("sieve get failed")
-        return r.stdout
+        # doveadm prints a "sieve script" header line before the content (lab run 48890493824: +14 bytes).
+        out = r.stdout
+        return out[len("sieve script\n"):] if out.startswith("sieve script\n") else out
 
     def put(self, user, name, text):
         return self._run("put", "-u", user, name, stdin=text).returncode == 0

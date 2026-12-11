@@ -490,31 +490,62 @@ def run(lab, fetch_fields, host, base_domain):
             time.sleep(3)
     check("imported_sieve_rule_files_delivery", folder == "Lab-Filtered", folder=folder)
 
-    # External inbound SMTP (`miabmig inbound-smtp-test`) from outside mailcow's trusted networks: a container on
-    # Docker's default bridge reaches the published port 25 through the host, as a remote MTA would.
+    # External inbound SMTP (`miabmig inbound-smtp-test`). Postfix's observed client address is recorded for
+    # every probe, because mailcow trusts its own Docker subnet (mynetworks_style = subnet).
     inbound = work / "inbound"
     inbound.mkdir(mode=0o700, exist_ok=True)
-    # The host's primary IPv4 (not the bridge gateway): published ports are DNATed there, keeping the client
-    # address. The address postfix observed is recorded so a proxied (trusted) source cannot pass as external.
     primary = subprocess.run(["ip", "-4", "route", "get", "192.0.2.1"], capture_output=True, text=True).stdout
-    primary = primary.split(" src ")[1].split()[0] if " src " in primary else "host-gateway"
+    primary = primary.split(" src ")[1].split()[0]
+    args = ["inbound-smtp-test", "--host", host, "--recipient", h2, "--recipient", f"team@{RDOM}",
+            "--expect-reject", f"nobody@{RDOM}", "--relay-probe", "probe@elsewhere.invalid"]
+
+    def observed(since):
+        logs = lab.sh("docker", "compose", "logs", "--no-color", "--since", str(int(since) - 5), "postfix-mailcow",
+                      check=False).stdout
+        return sorted({ln.split("CONNECT from [")[1].split("]")[0] for ln in logs.splitlines()
+                       if "CONNECT from [" in ln})
+
+    def result(name):
+        f = inbound / name
+        return json.loads(f.read_text()) if f.exists() else {}
+
+    # (a) Through Docker's proxy (a container on another bridge): postfix sees mailcow's gateway and trusts it.
     since = time.time()
-    r = subprocess.run(["docker", "run", "--rm", "--add-host", f"{host}:{primary}", "-v", f"{ROOT}:/t:ro",
-                        "-v", f"{inbound}:/w", "python:3.12-alpine", "python", "-B", "/t/miabmig.py",
-                        "inbound-smtp-test", "--host", host, "--recipient", h2, "--recipient", f"team@{RDOM}",
-                        "--expect-reject", f"nobody@{RDOM}", "--relay-probe", "probe@elsewhere.invalid",
-                        "--out", "/w/inbound.json"], capture_output=True, text=True, timeout=600)
-    res = json.loads((inbound / "inbound.json").read_text()) if (inbound / "inbound.json").exists() else {}
+    subprocess.run(["docker", "run", "--rm", "--add-host", f"{host}:{primary}", "-v", f"{ROOT}:/t:ro",
+                    "-v", f"{inbound}:/w", "python:3.12-alpine", "python", "-B", "/t/miabmig.py", *args,
+                    "--out", "/w/proxied.json"], capture_output=True, text=True, timeout=600)
+    proxied = {d["kind"]: d.get("result") for d in result("proxied.json").get("details", [])}
+    clients = observed(since)
+    check("known_finding_proxied_source_is_trusted_and_relays", clients == ["172.22.1.1"]
+          and proxied.get("relay_probe") == "open_relay", clients=clients, relay=proxied.get("relay_probe"))
+
+    # (b) A real external client: a network namespace routed through the host (DNAT keeps its address).
+    ns, ext, gw = "rhext", "198.51.100.2", "198.51.100.1"
+    setup = [["ip", "netns", "add", ns], ["ip", "link", "add", "rhext0", "type", "veth", "peer", "name", "rhext1"],
+             ["ip", "link", "set", "rhext1", "netns", ns], ["ip", "addr", "add", f"{gw}/30", "dev", "rhext0"],
+             ["ip", "link", "set", "rhext0", "up"], ["ip", "-n", ns, "addr", "add", f"{ext}/30", "dev", "rhext1"],
+             ["ip", "-n", ns, "link", "set", "rhext1", "up"], ["ip", "-n", ns, "link", "set", "lo", "up"],
+             ["ip", "-n", ns, "route", "add", "default", "via", gw]]
+    Path(f"/etc/netns/{ns}").mkdir(parents=True, exist_ok=True)
+    Path(f"/etc/netns/{ns}/hosts").write_text(f"127.0.0.1 localhost\n{primary} {host}\n")
+    try:
+        for cmd in setup:
+            subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+        since = time.time()
+        r = subprocess.run(["ip", "netns", "exec", ns, sys.executable, "-B", str(ROOT / "miabmig.py"), *args,
+                            "--out", str(inbound / "external.json")], capture_output=True, text=True, timeout=600)
+        clients = observed(since)
+    finally:
+        subprocess.run(["ip", "netns", "del", ns], capture_output=True)
+        subprocess.run(["ip", "link", "del", "rhext0"], capture_output=True)
+        shutil.rmtree(f"/etc/netns/{ns}", ignore_errors=True)
+    res = result("external.json")
     sm = res.get("summary", {})
+    check("inbound_client_address_is_external", clients == [ext], clients=clients)
     check("cli_inbound_smtp_as_expected_from_outside", r.returncode == 0 and sm.get("verdict") == "inbound_as_expected",
           rc=r.returncode, tls=sm.get("tls"), accepted=sm.get("recipients_accepted"),
           unknown_rejected=sm.get("unknown_rejected"), relay_refused=sm.get("relay_refused"),
           deferred=sm.get("deferred"), stderr=lab.redact(r.stderr)[-300:])
-    logs = lab.sh("docker", "compose", "logs", "--no-color", "--since", str(int(since) - 5), "postfix-mailcow",
-                  check=False).stdout
-    clients = sorted({ln.split("CONNECT from [")[1].split("]")[0] for ln in logs.splitlines() if "CONNECT from [" in ln})
-    check("inbound_client_address_observed_outside_mailcow_network", bool(clients) and not any(
-        c.startswith("172.22.1.") or c.startswith("127.") for c in clients), clients=clients, target=primary)
     codes = {d["kind"]: d.get("code") for d in res.get("details", [])}
     check("inbound_unknown_user_and_relay_refused_5xx", all(isinstance(codes.get(k), int) and 500 <= codes[k] < 600
                                                             for k in ("expect_reject", "relay_probe")), codes=codes)

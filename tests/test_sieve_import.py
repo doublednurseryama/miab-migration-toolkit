@@ -102,5 +102,15 @@ class SieveImportTests(unittest.TestCase):
         self.assertEqual(self.run_import(execute=True)["result_counts"], {"error": 1})
 
 
+class DoveadmSieveTests(unittest.TestCase):
+    def test_get_strips_doveadm_header(self):
+        from types import SimpleNamespace
+        out = "sieve script\n" + VACATION + "\n"
+        d = si.DoveadmSieve("/nonexistent", runner=lambda *a, **k: SimpleNamespace(returncode=0, stdout=out))
+        self.assertTrue(si._same(d.get(U, "vacation"), VACATION))
+        d = si.DoveadmSieve("/nonexistent", runner=lambda *a, **k: SimpleNamespace(returncode=0, stdout=VACATION))
+        self.assertEqual(d.get(U, "vacation"), VACATION)
+
+
 if __name__ == "__main__":
     unittest.main()
