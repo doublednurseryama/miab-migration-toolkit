@@ -169,7 +169,7 @@ def read_sql(addresses, hashes):
     rows = []
     for a in addresses:
         rows.append("SELECT JSON_OBJECT('username',username,'authsource',authsource,"
-                    f"'pw_fp',SHA2(password,256),'imported',password={q(hashes[a])},"
+                    f"'pw_fp',SHA2(password,256),'imported',BINARY password=BINARY {q(hashes[a])},"
                     f"'attributes',attributes) FROM mailbox WHERE username={q(a)};")
     return "\n".join(rows) + "\n"
 
@@ -195,7 +195,8 @@ def update_sql(address, value, fingerprint, expect, regate=False, observed=None)
     return (f"UPDATE mailbox SET {setter} WHERE username={q(address)} AND authsource='mailcow'"
             f" AND SHA2(password,256)={q(fingerprint)}{guard};\n"
             f"SELECT ROW_COUNT();\n"
-            f"SELECT COUNT(*) FROM mailbox WHERE username={q(address)} AND authsource='mailcow' AND password={q(value)}"
+            f"SELECT COUNT(*) FROM mailbox WHERE username={q(address)} AND authsource='mailcow'"
+            f" AND BINARY password=BINARY {q(value)}"
             f"{gate_conditions(gate)};\n")
 
 
@@ -260,8 +261,9 @@ class ComposeTarget:
         check_lab_hostname(mailcow_hostname(self.dir))
         compose = lab_compose(self.dir, project)
         config = json.loads(self._probe(compose + ("config", "--format", "json")))
-        if config.get("name") != project or any(v.get("external") for v in config.get("volumes", {}).values()):
-            raise ImportRefused("synthetic Compose project uses an unexpected name or external volume")
+        if (config.get("name") != project or digest(config) != binding.get("config")
+                or any(v.get("external") for v in config.get("volumes", {}).values())):
+            raise ImportRefused("resolved Compose configuration does not match the provisioned synthetic lab")
         engine = self._probe(DOCKER + ("info", "--format", "{{.ID}}")).strip()
         if not engine or engine != binding.get("engine"):
             raise ImportRefused("Docker engine does not match the provisioned synthetic lab")

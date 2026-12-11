@@ -192,6 +192,7 @@ class Lab:
         self.private_json(self.mc / hash_import.LAB_BINDING, {
             "project": self.project,
             "files": hash_import.lab_file_digests(self.mc),
+            "config": hash_import.digest(json.loads(self.compose("config", "--format", "json").stdout)),
             "engine": self.sh(*hash_import.DOCKER, "info", "--format", "{{.ID}}").stdout.strip(),
             "containers": {service: self.compose("ps", "--no-trunc", "-q", service).stdout.strip()
                            for service in hash_import.LAB_SERVICES},

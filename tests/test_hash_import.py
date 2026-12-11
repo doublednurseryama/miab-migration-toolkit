@@ -402,6 +402,8 @@ class HashImportTests(unittest.TestCase):
     def test_sql_is_parameter_safe(self):
         sql = hi.update_sql("alpha@one.invalid", H1, "0" * 64, GATED)
         self.assertIn("SHA2(password,256)='" + "0" * 64 + "'", sql)
+        self.assertIn("BINARY password=BINARY", sql)
+        self.assertIn("BINARY password=BINARY", hi.read_sql(["alpha@one.invalid"], self.hashes))
         self.assertNotIn("JSON_SET", sql)
         back = hi.update_sql("alpha@one.invalid", H1, "0" * 64, GATED, regate=True,
                              observed={"imap_access": "1"})
@@ -430,8 +432,11 @@ class HashImportTests(unittest.TestCase):
         for name in hi.LAB_FILES[:2]:
             (self.dir / name).write_text("{}")
         marker = self.dir / hi.LAB_BINDING
+        config = {"name": project, "services": {s: {"labels": {hi.LAB_LABEL: project}}
+                                                 for s in hi.LAB_SERVICES}}
         marker.write_text(json.dumps({"project": project, "files": hi.lab_file_digests(self.dir),
-                                      "engine": "synthetic-engine", "containers": containers}))
+                                      "engine": "synthetic-engine", "containers": containers,
+                                      "config": hi.digest(config)}))
         marker.chmod(0o600)
         altered_label = False
 
@@ -440,8 +445,7 @@ class HashImportTests(unittest.TestCase):
             if "info" in cmd:
                 out = "synthetic-engine"
             elif "config" in cmd:
-                out = json.dumps({"name": project, "services": {s: {"labels": {hi.LAB_LABEL: project}}
-                                                                for s in hi.LAB_SERVICES}})
+                out = json.dumps(config)
             elif "ps" in cmd:
                 out = containers[cmd[-1]]
             elif "inspect" in cmd:
@@ -481,6 +485,9 @@ class HashImportTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"DOCKER_CONTEXT": "remote"}):
             with self.assertRaisesRegex(hi.ImportRefused, "overrides are forbidden"):
                 hi.ComposeTarget(self.dir, runner=runner).flush()
+        config["volumes"] = {"db": {"external": True}}
+        with self.assertRaisesRegex(hi.ImportRefused, "resolved Compose configuration"):
+            hi.ComposeTarget(self.dir, runner=runner).flush()
         (self.dir / hi.LAB_OVERRIDE).write_text('{"changed": true}')
         with self.assertRaisesRegex(hi.ImportRefused, "configuration does not match"):
             hi.ComposeTarget(self.dir, runner=runner).flush()
