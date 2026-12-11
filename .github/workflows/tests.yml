@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python: ['3.10', '3.12', '3.13']
+        python: ['3.10', '3.12', '3.13', '3.14']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -20,22 +20,23 @@ jobs:
           cd "$RUNNER_TEMP" && miabmig version
 
   lab-dovecot:
-    name: Isolated Dovecot lab (synthetic)
+    name: Isolated Dovecot and Duplicity lab (synthetic)
     # Pinned: Ubuntu 24.04 ships Dovecot 2.3 (as MIAB and mailcow use); newer images ship 2.4.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install Dovecot 2.3 without starting a system service
+      - name: Install Dovecot 2.3 (no system service) and Duplicity
         run: |
           echo 'exit 101' | sudo tee /usr/sbin/policy-rc.d >/dev/null
           sudo chmod +x /usr/sbin/policy-rc.d
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends dovecot-core
+          sudo apt-get install -y -q --no-install-recommends dovecot-core duplicity gnupg
           sudo rm -f /usr/sbin/policy-rc.d
           id vmail || sudo useradd -r -u 5000 -U -d /nonexistent -s /usr/sbin/nologin vmail
           dovecot --version
+          duplicity --version
       - name: Lab integration tests
         run: |
-          sudo MIAB_LAB_DOVECOT=1 python3 -m unittest tests.test_lab_dovecot -v 2>&1 | tee lab.log
+          sudo MIAB_LAB_DOVECOT=1 MIAB_LAB_DUPLICITY=1 python3 -m unittest discover -s tests -p "test_lab_*.py" -v 2>&1 | tee lab.log
           grep -q "^OK$" lab.log
           ! grep -q "skipped" lab.log
