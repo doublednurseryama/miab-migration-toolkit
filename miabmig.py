@@ -2,7 +2,7 @@
 
 Subcommands forward to the individual tools:
   inventory, target, storage, compat, plan, sync-plan, verify, verify-messages, diff, nextcloud, gate, capture,
-  backup-chain, discover, restore-stage
+  backup-chain, discover, restore-stage, gate-status
 plus:
   run    run every applicable read-only step into a new private run directory
   guide  ask for the inputs interactively, confirm, then do `run`
@@ -23,6 +23,7 @@ import sys
 
 import capture_target
 import compat
+import credential_gate
 import diff_runs
 import discover
 import duplicity_chain
@@ -46,7 +47,7 @@ FORWARD = {
     "diff": diff_runs.main, "nextcloud": nextcloud_inventory.main, "gate": gates.main,
     "capture": capture_target.main, "verify-messages": message_verify.main,
     "backup-chain": duplicity_chain.main, "discover": discover.main,
-    "restore-stage": restore_stage.main,
+    "restore-stage": restore_stage.main, "gate-status": credential_gate.main,
 }
 
 

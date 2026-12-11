@@ -1,0 +1,76 @@
+"""Forced-change gate status from a saved mailbox capture (offline)."""
+import json
+import os
+from pathlib import Path
+import stat
+import tempfile
+import unittest
+
+import credential_gate
+import miabmig
+from policy import GATED_PROTOCOLS
+import synthetic
+
+ALL0 = {p: "0" for p in GATED_PROTOCOLS}
+ALL1 = {p: "1" for p in GATED_PROTOCOLS}
+
+
+def mbox(user, **attrs):
+    return {"username": user, "active": 1, "attributes": attrs}
+
+
+PLAN = {"actions": [
+    {"op": "create_mailbox", "object": f"{u}@one.invalid",
+     "params": dict({p: 0 for p in GATED_PROTOCOLS}, protocol_gate="enable_after_confirmed_password_change")}
+    for u in ("alpha", "bravo", "charlie", "delta", "echo", "sales", "synthx")
+] + [{"op": "create_mailbox", "object": "svc@one.invalid", "params": {"account_class": "service"}},
+     {"op": "create_alias", "object": "x@one.invalid", "params": {"protocol_gate": "x"}}]}
+CAPTURE = [
+    mbox("alpha@one.invalid", force_pw_update="1", **ALL0),
+    mbox("bravo@one.invalid", force_pw_update="0", passwd_update="2026-12-12 09:00:00", **ALL0),
+    mbox("charlie@one.invalid", force_pw_update="0", passwd_update="2026-12-12 09:00:00", **ALL1),
+    mbox("delta@one.invalid", force_pw_update="0", passwd_update="2026-12-12 09:00:00",
+         **dict(ALL0, imap_access="1")),
+    mbox("echo@one.invalid", force_pw_update="0", **ALL0),            # cleared without a recorded change
+    mbox("sales@one.invalid", force_pw_update="1", **ALL1),           # opened before the change
+    mbox("svc@one.invalid", force_pw_update="0", **ALL1),
+]
+
+
+class CredentialGateTests(unittest.TestCase):
+    def test_states(self):
+        summary, details = credential_gate.evaluate(PLAN, CAPTURE)
+        states = {d["object"].split("@")[0]: d["state"] for d in details}
+        self.assertEqual(states, {"alpha": "pending_change", "bravo": "release_candidate", "charlie": "released",
+                                  "delta": "partially_released", "echo": "needs_review", "sales": "needs_review",
+                                  "synthx": "not_on_target"})
+        self.assertEqual(summary["gated_accounts"], 7)
+        bravo = [d for d in details if d["object"].startswith("bravo")][0]["proposed_action"]
+        self.assertFalse(bravo["executable"])
+        self.assertEqual(bravo["params"], {p: 1 for p in GATED_PROTOCOLS})
+        text = json.dumps(summary)
+        for sentinel in synthetic.SENTINELS:
+            self.assertNotIn(sentinel, text)
+
+    def test_changed_after(self):
+        summary, _ = credential_gate.evaluate(PLAN, CAPTURE, changed_after="2026-12-13T00:00:00")
+        self.assertEqual(summary["state_counts"].get("release_candidate"), None)
+        self.assertEqual(summary["state_counts"]["needs_review"], 5)
+
+    def test_cli_private_output(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, d)
+        (d / "api").mkdir()
+        (d / "api" / "mailbox_all.json").write_text(json.dumps(CAPTURE))
+        (d / "plan.json").write_text(json.dumps(PLAN))
+        out = d / "gate.json"
+        args = ["gate-status", "--plan", str(d / "plan.json"), "--api-dir", str(d / "api"), "--out", str(out)]
+        self.assertEqual(miabmig.main(args), 0)
+        self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o600)
+        self.assertEqual(miabmig.main(args), 3)  # never overwrite
+        (d / "api" / "mailbox_all.json").write_text('{"not": "a list"}')
+        self.assertEqual(credential_gate.main(args[1:-2]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

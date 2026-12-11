@@ -3,8 +3,10 @@
 Proves on synthetic accounts: the dsync-server command transport through the
 SSH forced-command wrapper, one-way sync keeping destination-only mail,
 backup deleting it, message-level verification on real exports, and
-Dovecot verifying a preserved SHA512-CRYPT hash. It does not prove mailcow
-behaviour (MySQL passdb, SOGo, force_pw_update); that needs a mailcow lab.
+Dovecot verifying a preserved SHA512-CRYPT hash, and mailcow's own PHP
+verify_hash() (fetched at a pinned commit) accepting doveadm SHA512-CRYPT
+hashes as MIAB stores them. It does not prove the full mailcow login path
+(Lua passdb, SOGo, force_pw_update, gating); that needs a mailcow lab.
 """
 import json
 import os
@@ -17,6 +19,7 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from lab.dovecot_lab import DovecotLab, available  # noqa: E402
+from lab import mailcow_verify  # noqa: E402
 from message_verify import compare_dirs  # noqa: E402
 
 ENABLED = os.environ.get("MIAB_LAB_DOVECOT") == "1" and available()
@@ -158,6 +161,18 @@ class DovecotLabTests(unittest.TestCase):
         s = self.compare(src, "dst-hyb@one.invalid")
         self.assertEqual((s["verdict"], s["messages_compared"], s["extra_on_target"], s["uid_changed"]),
                          ("consistent_messages", 4, 0, 0))
+
+    def test_6_mailcow_verify_hash_accepts_miab_sha512_crypt(self):
+        if not mailcow_verify.php_available():
+            self.skipTest("php-cli not installed")
+        script = mailcow_verify.build_verifier(self.tmp.name)
+        for extra in ([], ["-r", "10000"]):  # MIAB default, and an explicit rounds= variant
+            hashed = subprocess.run(["doveadm", "pw", "-s", "SHA512-CRYPT", *extra, "-p", "synthpass-m"],
+                                    capture_output=True, text=True, check=True).stdout.strip()
+            self.assertTrue(hashed.startswith("{SHA512-CRYPT}$6$"))
+            self.assertTrue(mailcow_verify.verify(script, hashed, "synthpass-m"), extra)
+            self.assertFalse(mailcow_verify.verify(script, hashed, "wrong-pass"), extra)
+        self.assertFalse(mailcow_verify.verify(script, "{UNKNOWN}abc", "synthpass-m"))
 
 
 if __name__ == "__main__":

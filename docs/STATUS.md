@@ -1,8 +1,12 @@
-# Current status — 2026-12-11 (session 4)
+# Current status — 2026-12-11 (session 4, after the consolidated merge)
+
+Authoritative baseline: `main` at eb3fb4c (merge of PR #13, which consolidated PRs #2–#12 and the assessment follow-up with all original commits). Regression on that commit: 117 tests, 106 unit tests pass on Python 3.10–3.14; GitHub Actions green. Feature branches are kept until the baseline is verified.
 
 Development authorized; production migration not authorized. No actual MIAB or mailcow instance tested. No release or deployment.
 
 ## Implemented (synthetic evidence only)
+
+- Assessment follow-up 7: mailcow credential path (source-read, mailcow 2026-11b @ 4721f2e). Every login is checked by mailcow's `verify_hash()`; `force_pw_update` blocks only the UI/API/SOGo, not IMAP/POP3/SMTP/Sieve/DAV/EAS, so policy now gates all six `*_access` flags until the change. `credential_gate.py` (`miabmig gate-status`) reads a saved mailbox capture and the private plan and reports pending / release-candidate / released / needs-review accounts, with non-executable re-enable proposals in a private file. Shared accounts can become mailcow shared mailboxes (`shared=1`, no login). Lab test written (pending its first CI run): mailcow's own `verify_hash()` (fetched at the pinned commit, run with php-cli) against MIAB-format `doveadm` SHA512-CRYPT hashes.
 
 - Assessment follow-up 6: backup restore tooling and lab. `restore_stage.py` (`miabmig restore-stage`): guarded Duplicity test restore — plan only unless `--execute`; explicit restore point; allowlisted paths (`mailinabox.version` key test, `mail`, `mail/mailboxes`, `mail/sieve`, `mail/users.sqlite`); staging new/empty, 0700, refused in Git worktrees and under Docker/mailcow/vmail storage; key file without group/other access, ≥43 characters, passed only in Duplicity's environment with a private temporary GnuPG home; minimal environment (`--pass-env` for backend credentials); URL, key and paths never printed; partial staging removed on failure. `lab/duplicity_lab.py` + `tests/test_lab_duplicity.py` (opt-in `MIAB_LAB_DUPLICITY=1`): real encrypted MIAB-style backups → chain check, key test, wrong-key refusal, point-in-time restores, restored users.sqlite inventory, and (with the Dovecot lab; not yet run) restore → import → message-level match → one-way catch-up.
 
@@ -44,10 +48,10 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
 
 ## Next authorized task
 
-1. Owner review of consolidated PR #13 (supersedes #2–#12); merge only with explicit approval.
-2. Owner decisions (recorded for gate G5): sync profile (`ssh-dsync` / `hybrid` / `backup-restore` / `staged-maildir`), credential strategy, Nextcloud authentication path, rollback plan, and backup restore verification.
-3. With approval: an isolated mailcow lab at the planned version, synthetic accounts only. Verify the credential lab test (docs/CREDENTIALS.md), `force_pw_update` and protocol gating, the dsync container wrapper and SSH forced command, the API field semantics, and a test restore from a synthetic Duplicity chain. Record the results, then update `VERIFIED_IMPORT_SCHEMES` with a citation.
-4. Version and environment discovery on the real servers only with explicit approval: `miabmig discover --role source` / `--role target` (read-only; output reviewed before it leaves the host).
+1. Isolated mailcow integration lab (synthetic only, ephemeral CI runner or a disposable VM; prepared, see docs/CREDENTIALS.md lab design): SHA512-CRYPT hash preservation through the full login path (IMAP, SMTP, SOGo, DAV), `force_pw_update` with the six-flag gate and its release, rollback, the dsync container wrapper with the SSH forced command, API field semantics, and import of a restored Duplicity copy through mailcow's Dovecot (complete backup-assisted mailbox migration). Then set `VERIFIED_IMPORT_SCHEMES` with a citation.
+2. CI: run the Duplicity lab and Python 3.14 (workflow change prepared; needs a token with the `workflow` scope).
+3. Owner decisions (gate G5): sync profile, credential strategy, Nextcloud authentication path, rollback plan, backup restore verification.
+4. Read-only `miabmig discover` on the real servers only with explicit approval.
 
 No write operations against real systems before the lab results are reviewed.
 

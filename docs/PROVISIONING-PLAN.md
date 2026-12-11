@@ -68,7 +68,7 @@ Plan-level blockers come from the compatibility checks (for example, destination
  "classes": {"human": {"force_pw_update": true, "gate_protocols_until_changed": true}}}
 ```
 
-  - Human accounts get `force_pw_update=1`. Because mailcow documents enforcement only at the next mailcow UI login, IMAP, POP3, SMTP and ManageSieve access start disabled (`protocol_gate`) until the change is confirmed. This gating needs a lab test.
+  - Human accounts get `force_pw_update=1`. mailcow enforces it only in its UI/API/SOGo (source-read @ 4721f2e), so IMAP, POP3, SMTP, Sieve, DAV and EAS access start disabled (`protocol_gate`) until the change is confirmed; `miabmig gate-status` reports release candidates. This gating needs a mailcow lab test.
   - Credential choice: keep the source hash when its scheme is lab-verified (`proposed`); when the scheme is only documented as verifiable, keep it but mark `needs_verification`; otherwise use a unique temporary credential generated at apply time and delivered out of band.
-  - Service and shared accounts get no interactive change and need a coordinated rotation plan reference; without one they are `needs_decision`.
+  - Service and shared accounts get no interactive change and need a coordinated rotation plan reference; without one they are `needs_decision`. A shared account with `"mailcow_shared": true` becomes a mailcow shared mailbox (`shared=1`, no login); it needs a private `members_ref` (otherwise `needs_decision`).
   - Scheme labels are classified inside SQLite per account. Hash values never enter Python or a plan.
