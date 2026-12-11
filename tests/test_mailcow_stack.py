@@ -45,6 +45,26 @@ class HarnessTests(unittest.TestCase):
             plain.sendall.assert_called_once_with(b"STARTTLS\r\n")
             tls.return_value.wrap_socket.assert_called_once_with(plain, server_hostname=HOST)
 
+    def test_eas_requires_capability_headers_and_distinguishes_denial(self):
+        lab = Lab(".", {})
+        for status, headers, want in (
+            (200, {"MS-ASProtocolVersions": "14.1", "MS-ASProtocolCommands": "Sync,FolderSync"}, "ok"),
+            (200, {"MS-ASProtocolVersions": "14.1"}, "error"),
+            (401, {}, "refused"),
+            (302, {"Location": "https://elsewhere.example.invalid/"}, "error"),
+            (403, {}, "error"),
+            (503, {}, "error"),
+        ):
+            with (self.subTest(status=status, headers=headers), mock.patch.object(lab, "tls"),
+                  mock.patch("lab.mailcow_stack.http.client.HTTPSConnection") as factory):
+                client = factory.return_value
+                client.getresponse.return_value.status = status
+                client.getresponse.return_value.getheader.side_effect = headers.get
+                self.assertEqual(lab.eas("account@example.invalid", "synthetic")[0], want)
+                client.request.assert_called_once()
+                self.assertEqual(client.request.call_args.args, ("OPTIONS", "/Microsoft-Server-ActiveSync"))
+                client.close.assert_called_once()
+
     def test_hash_pattern_is_the_sql_guard(self):
         good = "{SHA512-CRYPT}$6$abcdefgh$" + "A" * 86
         self.assertTrue(HASH_RE.fullmatch(good))

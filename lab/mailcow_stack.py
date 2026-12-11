@@ -76,6 +76,7 @@ import socket
 import base64
 import email.utils
 import http.cookiejar
+import http.client
 import imaplib
 import json
 import mailbox
@@ -530,18 +531,24 @@ class Lab:
             return "error", type(exc).__name__
 
     def eas(self, user, password):
-        """ActiveSync OPTIONS through nginx auth_request (sogo-auth.php, service EAS)."""
-        token = __import__("base64").b64encode(f"{user}:{password}".encode()).decode()
-        req = urllib.request.Request(f"https://{HOST}/Microsoft-Server-ActiveSync", method="OPTIONS",
-                                     headers={"Authorization": f"Basic {token}"})
+        """Check authenticated ActiveSync capability negotiation on the disposable stack."""
+        token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+        client = http.client.HTTPSConnection(HOST, timeout=20, context=self.tls())
         try:
-            with urllib.request.urlopen(req, timeout=30, context=self.tls()) as r:
-                versions = r.headers.get("MS-ASProtocolVersions", "")
-                return ("ok" if r.status == 200 and versions else "error"), f"status={r.status} versions={versions}"
-        except urllib.error.HTTPError as e:
-            return ("refused" if e.code == 401 else "error"), f"status={e.code}"
-        except OSError as e:
-            return "error", f"{type(e).__name__}: {e}"[:200]
+            # An explicit connection prevents forwarding credentials on redirects.
+            client.request("OPTIONS", "/Microsoft-Server-ActiveSync",
+                           headers={"Authorization": f"Basic {token}"})
+            response = client.getresponse()
+            if (response.status == 200 and response.getheader("MS-ASProtocolVersions")
+                    and response.getheader("MS-ASProtocolCommands")):
+                return "ok", "ActiveSync protocol versions and commands advertised"
+            if response.status == 401:
+                return "refused", "HTTP 401"
+            return "error", f"unexpected ActiveSync response: HTTP {response.status}"
+        except (OSError, http.client.HTTPException) as exc:
+            return "error", type(exc).__name__
+        finally:
+            client.close()
 
     def web(self):
         """A mailcow UI session: returns (page, token, login). login(user, pw) -> final URL path after redirects."""
