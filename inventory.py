@@ -131,6 +131,11 @@ def classify_aliases(rows):
 
 
 def inventory(path, mailboxes_root=None):
+    return inventory_with_facts(path, mailboxes_root)[0]
+
+
+def inventory_with_facts(path, mailboxes_root=None):
+    """(aggregate summary, in-memory facts) from one read-only snapshot. Never print the facts."""
     with _open(path) as (db, tables, cols):
         users, aliases = cols["users"], cols["aliases"]
         counts = Counter()
@@ -191,7 +196,7 @@ def inventory(path, mailboxes_root=None):
             1 for s, _, _ in facts["aliases"] if (s or "").strip().lower() in facts["users"]),
         "archived_mailboxes": None if facts["archived"] is None else len(facts["archived"]),
     })
-    return result
+    return result, facts
 
 
 def main(argv=None):

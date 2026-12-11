@@ -11,7 +11,7 @@ from pathlib import Path
 import sqlite3
 import sys
 
-from inventory import UnsupportedSchema, classify_aliases, inventory, source_facts, _domain
+from inventory import UnsupportedSchema, classify_aliases, inventory_with_facts, _domain
 from storage_inventory import storage_inventory
 from target_inventory import summarize, target_facts
 
@@ -185,8 +185,7 @@ def storage_checks(checks, storage):
 
 
 def report(db, api_dir, mailboxes_root=None, sieve_root=None):
-    src_summary = inventory(db, mailboxes_root)
-    src = source_facts(db, mailboxes_root)
+    src_summary, src = inventory_with_facts(db, mailboxes_root)  # one consistent snapshot
     tgt = target_facts(api_dir)
     checks = compare(src, tgt)
     schemes = src_summary["password_scheme_counts"]

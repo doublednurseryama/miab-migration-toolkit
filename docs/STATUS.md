@@ -22,15 +22,15 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
 
 ## Evidence
 
-`python3 -m unittest discover -s tests -v`: 65/65 pass on Python 3.10.20, 3.11.18, 3.12.3 and 3.13.18 (local, synthetic). GitHub Actions "Synthetic tests" (3.10/3.12/3.13) passed for this change (run 48675204638) and for main @ 82fa590 (run 48663571744). No live compatibility evidence.
+`python3 -m unittest discover -s tests -v`: 68/68 pass on Python 3.10.20, 3.11.18, 3.12.3 and 3.13.18 (local, synthetic). GitHub Actions "Synthetic tests" (3.10/3.12/3.13) passed for this change (run 48675204638) and for main @ 82fa590 (run 48663571744). No live compatibility evidence.
 
 ## Known gaps
 
-No apply step, sync execution or live API client (saved snapshots only), source-version discovery, Sieve import, app passwords, Nextcloud migration, SSO, password import, provisioning or mailbox sync. Source DB is read twice by `compat.py` (inventory then facts); use a consistent snapshot. Domain-alias handling of mailcow's alias-domain semantics (same local part) vs MIAB `@a -> @b` is assumed equivalent but unverified. Status thresholds are conservative proposals for review.
+No apply step, sync execution or live API client (saved snapshots only), source-version discovery, Sieve import, app passwords, Nextcloud migration, SSO, password import, provisioning or mailbox sync.  Domain-alias handling of mailcow's alias-domain semantics (same local part) vs MIAB `@a -> @b` is assumed equivalent but unverified. Status thresholds are conservative proposals for review.
 
 ## Next authorized task
 
-Owner review of compatibility statuses and the dry-run plan design. Owner decision needed on sync transport (docs/SYNC-PLAN.md). Owner decisions: sync transport; Nextcloud authentication path after mail move (docs/NEXTCLOUD.md). Owner decision: credential strategy (docs/CREDENTIALS.md). Next offline work: end-to-end synthetic rehearsal test (all tools chained over one fixture set, including a clean scenario that reaches every gate except lab-only ones); code review pass. Lab verification of plan mappings in an isolated mailcow instance before any apply step. No write operations before review of the actual target API/schema and isolated test design.
+Owner review of compatibility statuses and the dry-run plan design. Owner decision needed on sync transport (docs/SYNC-PLAN.md). Owner decisions: sync transport; Nextcloud authentication path after mail move (docs/NEXTCLOUD.md). Owner decision: credential strategy (docs/CREDENTIALS.md). End-to-end synthetic rehearsal test chains every tool: a clean scenario passes all gates except G2, which stays `unknown` on password_hash_import until lab evidence exists. Next work needs owner input (decisions above) or an isolated lab; offline candidates: Sieve script export/import planning, per-domain DNS record expectations report. Lab verification of plan mappings in an isolated mailcow instance before any apply step. No write operations before review of the actual target API/schema and isolated test design.
 
 Reproduce: `python3 -m unittest discover -s tests -v`
 
