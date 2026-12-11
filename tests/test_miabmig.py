@@ -107,5 +107,15 @@ class CliTests(unittest.TestCase):
         self.assertEqual(eof.returncode, 1)
 
 
+
+class PackagingTests(unittest.TestCase):
+    def test_every_top_level_module_is_packaged(self):
+        import re
+        text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text()
+        listed = set(re.findall(r'"([a-z_]+)"', text.split("py-modules", 1)[1].split("]", 1)[0]))
+        present = {p.stem for p in (Path(__file__).resolve().parent.parent).glob("*.py")}
+        self.assertEqual(present - listed, set())
+
+
 if __name__ == "__main__":
     unittest.main()
