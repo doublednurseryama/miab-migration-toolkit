@@ -40,9 +40,11 @@ class FakeTarget:
         if self.before_swap:
             self.before_swap(address)
         r = self.rows[address]
-        ok = (r["authsource"] == "mailcow" and fp(r["password"]) == fingerprint
-              and (r["attributes"] == observed if regate
-                   else all(r["attributes"].get(k) == v for k, v in expect.items())))
+        if regate:
+            gate_matches = observed is None or r["attributes"] == observed
+        else:
+            gate_matches = all(r["attributes"].get(k) == v for k, v in expect.items())
+        ok = r["authsource"] == "mailcow" and fp(r["password"]) == fingerprint and gate_matches
         if ok:
             r["password"] = value
             if regate:

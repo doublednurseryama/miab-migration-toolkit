@@ -36,6 +36,8 @@ Run 48846462031 (commit 897a731): **37 of 37 checks passed**, with no failed, sk
 
 The credential review branch binds SQL and Dovecot operations to the local Docker engine, explicit Compose configuration and exact containers provisioned by this harness. P8 now checks that a simulated flush failure leaves rollback incomplete and that a subsequent recovery flushes and revokes sessions. Earlier run totals above apply to their original commits.
 
+Run 48877328970 at `8e19703` passed 70/70 on the hardened code, including interrupted rollback recovery and the empty-session kick outcome.
+
 ## Not covered by this lab
 
 - ManageSieve, ActiveSync (EAS) and SOGo web login with a preserved hash.
