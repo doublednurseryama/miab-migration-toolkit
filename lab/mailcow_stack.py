@@ -811,9 +811,12 @@ LogLevel VERBOSE
         sm = compare(src.export(push_u), target_tsv(push_u))
         lab.check("P9", "push_backup_message_level_match", sm["verdict"] == "consistent_messages"
                   and sm["messages_compared"] == 4, verdict=sm["verdict"], messages=sm["messages_compared"])
-        src.deliver(push_u, msg("push-4"))
-        src.doveadm("flags", "add", "-u", push_u, "\\Answered", "mailbox", "INBOX", "uid", "2")
+        # Incremental after mailcow has received mail of its own in INBOX: new source mail in INBOX
+        # (its UID is taken on the target) and in Sent (no conflict), plus a flag change.
         lab.dovecot("doveadm", "save", "-u", push_u, input_text=msg("target-only").decode())
+        src.deliver(push_u, msg("push-4"))
+        src.deliver(push_u, msg("push-sent-2"), folder="Sent")
+        src.doveadm("flags", "add", "-u", push_u, "\\Answered", "mailbox", "INBOX", "uid", "2")
         before = src.export(push_u)
         r = push("sync", push_u)
         lab.check("P9", "push_incremental_one_way_sync", r.returncode == 0, rc=r.returncode)
@@ -822,9 +825,24 @@ LogLevel VERBOSE
         kept = "target-only@synth.invalid" in dest
         dest_wo = "".join(line + "\n" for line in dest.splitlines() if "target-only@synth.invalid" not in line)
         sm = compare(before, dest_wo)
-        lab.check("P9", "push_incremental_match_and_target_only_mail_kept", kept
-                  and sm["verdict"] == "consistent_messages" and sm["messages_compared"] == 5,
-                  verdict=sm["verdict"], messages=sm["messages_compared"], target_only_kept=kept)
+        hard = {k: sm.get(k, 0) for k in ("missing_on_target", "size_mismatch", "flag_mismatch",
+                                          "message_id_mismatch", "uid_changed")}
+        lab.check("P9", "push_incremental_no_loss_or_content_change", kept and sm["messages_compared"] == 6
+                  and not any(v for k, v in hard.items() if k != "uid_changed"), target_only_kept=kept,
+                  messages=sm["messages_compared"], **hard)
+
+        def uid_of(tsv, mid):
+            for line in tsv.splitlines():
+                cols = line.split("\t")
+                if len(cols) >= 6 and mid in cols[5]:
+                    return cols[0], cols[1]
+            return None
+        s_sent, t_sent = uid_of(before, "push-sent-2@"), uid_of(dest, "push-sent-2@")
+        lab.check("P9", "push_incremental_uid_kept_where_no_target_mail", s_sent is not None and s_sent == t_sent)
+        s_in, t_in = uid_of(before, "push-4@"), uid_of(dest, "push-4@")
+        lab.check("P9", "push_incremental_uid_changes_where_target_received_mail",
+                  hard["uid_changed"] == 1 and s_in is not None and t_in is not None and s_in != t_in,
+                  uid_changed=hard["uid_changed"])
 
         # Refusals over real SSH.
         other_before = target_tsv(other_u)
