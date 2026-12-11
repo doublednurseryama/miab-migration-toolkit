@@ -85,7 +85,7 @@ def target_facts(directory):
             "quota": _int(r.get("quota")), "active": _int(r.get("active"))}),
         "aliases": ("address", lambda r: {
             "is_catch_all": _int(r.get("is_catch_all")),
-            "goto_count": len([g for g in str(r.get("goto") or "").split(",") if g.strip()]),
+            "goto": frozenset(g.strip().lower() for g in str(r.get("goto") or "").split(",") if g.strip()),
             "active": _int(r.get("active"))}),
         "alias_domains": ("alias_domain", lambda r: {
             "target_domain": _str(r.get("target_domain")), "active": _int(r.get("active"))}),
