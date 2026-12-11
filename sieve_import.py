@@ -136,8 +136,12 @@ def import_account(target, sieve_root, address, execute, allow_redirect):
             entry["scripts"].append({"name": name, "result": "compile_or_write_failed"})
             entry["result"] = "compile_or_write_failed"
             return entry
-        ok = _same(target.get(address, name), text)
-        entry["scripts"].append({"name": name, "result": "imported_verified" if ok else "readback_mismatch"})
+        got = target.get(address, name)
+        ok = _same(got, text)
+        item = {"name": name, "result": "imported_verified" if ok else "readback_mismatch"}
+        if not ok:
+            item.update(source_bytes=len(text.encode()), target_bytes=len(got.encode()))  # sizes only, no content
+        entry["scripts"].append(item)
         if not ok:
             entry["result"] = "readback_mismatch"
             return entry

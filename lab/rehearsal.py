@@ -465,9 +465,12 @@ def run(lab, fetch_fields, host, base_domain):
           and not any(x[:1] == ["rules"] for x in sieve_list()), rc=rc, stderr=err)
     rc, out, err = cli(*sargs, "--execute")
     listed = sieve_list()
+    receipts = sorted((work / "sieve-receipts").glob("sieve-import-*.json"))
+    exec_entry = (json.loads(receipts[-1].read_text()).get("accounts") or [{}])[0] if receipts else {}
     check("cli_sieve_import_executes", rc == 0 and out and out["result_counts"] == {"ok": 1}
           and ["rules", "ACTIVE"] in [x[:2] for x in listed] and ["vacation"] in [x[:1] for x in listed],
-          rc=rc, listed=len(listed), stderr=err)
+          rc=rc, listed=len(listed), stderr=err, result=exec_entry.get("result"), active=exec_entry.get("active"),
+          error=exec_entry.get("error"), scripts=exec_entry.get("scripts"))
     rc, out, _ = cli(*sargs, "--execute")
     receipts = sorted((work / "sieve-receipts").glob("sieve-import-*.json"))
     last = json.loads(receipts[-1].read_text()) if receipts else {}
@@ -491,7 +494,12 @@ def run(lab, fetch_fields, host, base_domain):
     # Docker's default bridge reaches the published port 25 through the host, as a remote MTA would.
     inbound = work / "inbound"
     inbound.mkdir(mode=0o700, exist_ok=True)
-    r = subprocess.run(["docker", "run", "--rm", "--add-host", f"{host}:host-gateway", "-v", f"{ROOT}:/t:ro",
+    # The host's primary IPv4 (not the bridge gateway): published ports are DNATed there, keeping the client
+    # address. The address postfix observed is recorded so a proxied (trusted) source cannot pass as external.
+    primary = subprocess.run(["ip", "-4", "route", "get", "192.0.2.1"], capture_output=True, text=True).stdout
+    primary = primary.split(" src ")[1].split()[0] if " src " in primary else "host-gateway"
+    since = time.time()
+    r = subprocess.run(["docker", "run", "--rm", "--add-host", f"{host}:{primary}", "-v", f"{ROOT}:/t:ro",
                         "-v", f"{inbound}:/w", "python:3.12-alpine", "python", "-B", "/t/miabmig.py",
                         "inbound-smtp-test", "--host", host, "--recipient", h2, "--recipient", f"team@{RDOM}",
                         "--expect-reject", f"nobody@{RDOM}", "--relay-probe", "probe@elsewhere.invalid",
@@ -502,6 +510,11 @@ def run(lab, fetch_fields, host, base_domain):
           rc=r.returncode, tls=sm.get("tls"), accepted=sm.get("recipients_accepted"),
           unknown_rejected=sm.get("unknown_rejected"), relay_refused=sm.get("relay_refused"),
           deferred=sm.get("deferred"), stderr=lab.redact(r.stderr)[-300:])
+    logs = lab.sh("docker", "compose", "logs", "--no-color", "--since", str(int(since) - 5), "postfix-mailcow",
+                  check=False).stdout
+    clients = sorted({ln.split("CONNECT from [")[1].split("]")[0] for ln in logs.splitlines() if "CONNECT from [" in ln})
+    check("inbound_client_address_observed_outside_mailcow_network", bool(clients) and not any(
+        c.startswith("172.22.1.") or c.startswith("127.") for c in clients), clients=clients, target=primary)
     codes = {d["kind"]: d.get("code") for d in res.get("details", [])}
     check("inbound_unknown_user_and_relay_refused_5xx", all(isinstance(codes.get(k), int) and 500 <= codes[k] < 600
                                                             for k in ("expect_reject", "relay_probe")), codes=codes)
