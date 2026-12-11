@@ -3,17 +3,20 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from lab.mailcow_stack import HASH_RE, HOST, Lab
+from hash_import import HASH_PATTERNS
+from lab.mailcow_stack import HOST, Lab
+
+HASH_RE = HASH_PATTERNS["SHA512-CRYPT"]
 
 
 class HarnessTests(unittest.TestCase):
     def test_hash_pattern_is_the_sql_guard(self):
         good = "{SHA512-CRYPT}$6$abcdefgh$" + "A" * 86
-        self.assertTrue(HASH_RE.match(good))
-        self.assertTrue(HASH_RE.match("{SHA512-CRYPT}$6$rounds=10000$abcdefgh$" + "b" * 86))
+        self.assertTrue(HASH_RE.fullmatch(good))
+        self.assertTrue(HASH_RE.fullmatch("{SHA512-CRYPT}$6$rounds=10000$abcdefgh$" + "b" * 86))
         for bad in (good + "'; DROP TABLE mailbox; --", good.replace("A", "'", 1), "{PLAIN}x",
                     "{SHA512-CRYPT}$6$abc$short"):
-            self.assertFalse(HASH_RE.match(bad), bad)
+            self.assertFalse(HASH_RE.fullmatch(bad), bad)
 
     def test_redaction_covers_generated_and_config_secrets(self):
         with tempfile.TemporaryDirectory() as d:

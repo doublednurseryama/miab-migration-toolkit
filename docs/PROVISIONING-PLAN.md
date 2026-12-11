@@ -2,6 +2,8 @@
 
 Status: design plus an offline plan generator (`plan.py`). There is **no apply step**. Nothing in this repository writes to a mail server.
 
+> **Required: create every mailcow domain with `restart_sogo=1`.** SOGo learns which domains exist only when its container starts, and `add/domain` restarts it only when `restart_sogo=1` is sent (the default is 0). Without the restart, CalDAV/CardDAV and ActiveSync answer **403 even for correct passwords** while IMAP, POP3 and SMTP work. If a domain was created without it, restart SOGo (`docker compose restart sogo-mailcow`) before testing DAV or EAS. The provisioning plan sets `restart_sogo: 1` on every `create_domain`. Evidence: [docs/MAILCOW-LAB.md](MAILCOW-LAB.md).
+
 ## Purpose
 
 Turn a source snapshot (MIAB `users.sqlite`) and a target snapshot (saved mailcow read-only API responses) into an ordered, reviewable list of the mailcow API calls an operator *would* make, with every conflict or unknown surfaced before anything is executed.

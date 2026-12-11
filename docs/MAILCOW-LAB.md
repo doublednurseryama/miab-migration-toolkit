@@ -26,7 +26,7 @@ Run 48846462031 (commit 897a731): **37 of 37 checks passed**, with no failed, sk
 | 48844887560 | 31/35 | The first SMTP connection closed before AUTH; DAV answered 403 to valid logins. Lab: wait for the mail service greetings. |
 | 48845801751 | 34/35 | DAV still answered 403 to valid logins (401 when gated): nginx's `sogo-auth.php` accepted the login, but SOGo did not know the domain. SOGo builds its per-domain user sources only at container start (`bootstrap-sogo.sh`), and `add/domain` restarts it only with `restart_sogo`. |
 
-**Operational finding:** when domains are created in mailcow (UI or API), SOGo must be restarted (`restart_sogo=1`). Otherwise DAV and ActiveSync for that domain fail with 403 even with correct passwords.
+**Operational requirement:** create every domain with `restart_sogo=1` (or restart `sogo-mailcow` afterwards). mailcow's API description says "SOGo sees the new domain only after a restart", and the default is 0. Without it, DAV and ActiveSync for that domain fail with 403 even for correct passwords. The planner now sets `restart_sogo: 1` on every `create_domain`.
 
 ## Not covered by this lab
 

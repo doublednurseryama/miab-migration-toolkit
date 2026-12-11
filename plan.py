@@ -33,6 +33,11 @@ from target_inventory import ENDPOINTS, target_facts
 PLAN_SCHEMA = 1
 MIB = 1024 ** 2
 STAGED_ACTIVE = 2  # proposal: login disabled until credentials are resolved
+# REQUIRED on every add/domain. SOGo builds its per-domain user sources only at container start, and
+# add/domain restarts it only with restart_sogo=1 (default 0; openapi.yaml "SOGo sees the new domain only
+# after a restart"). Without it, DAV and ActiveSync answer 403 even for correct passwords (lab runs
+# 48844887560 and 48845801751; fixed in 48846462031, docs/MAILCOW-LAB.md).
+RESTART_SOGO = 1
 
 
 SEVERITY = ("proposed", "exists_skip", "needs_verification", "needs_decision", "conflict", "blocked")
@@ -172,13 +177,14 @@ class Planner:
                 domain_ids[dom] = self.add("create_domain", dom, {
                     "domain": dom, "active": 1, "maxquota": lim["maxquota_mib"],
                     "defquota": lim["defquota_mib"], "quota": lim["quota_mib"],
-                    "mailboxes": lim["mailboxes"], "aliases": lim["aliases"]})
+                    "mailboxes": lim["mailboxes"], "aliases": lim["aliases"], "restart_sogo": RESTART_SOGO})
             else:
                 domain_ids[dom] = self.add("create_domain", dom, {
                     "domain": dom, "active": 1,
                     "maxquota": "OPERATOR_INPUT_MIB", "defquota": "OPERATOR_INPUT_MIB",
                     "quota": "OPERATOR_INPUT_MIB", "mailboxes": "OPERATOR_INPUT",
-                    "aliases": "OPERATOR_INPUT"}, status="needs_decision", reason="needs_operator_limits")
+                    "aliases": "OPERATOR_INPUT", "restart_sogo": RESTART_SOGO},
+                    status="needs_decision", reason="needs_operator_limits")
 
         for alias_dom, target_dom in sorted(domain_aliases.items()):
             existing = t_alias_domains.get(alias_dom)

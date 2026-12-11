@@ -7,9 +7,12 @@ mail.lab.test (127.0.0.1 via /etc/hosts), then proves end to end:
   P2  provisioning through the API: domain, a gated human mailbox
       (force_pw_update=1, six *_access flags 0), an ungated mailbox, a
       shared mailbox (shared=1) and a never-used import mailbox
-  P3  hash preservation: a MIAB-format {SHA512-CRYPT} hash written into
-      mailbox.password (parameter-checked SQL on stdin), Dovecot auth cache
-      flushed
+  P3  guarded hash import (`hash_import.py`): a plan whose gate state differs
+      from the target is refused as a whole; preflight-only by default;
+      MIAB-format {SHA512-CRYPT} hashes imported with compare-and-swap,
+      read-back and auth-cache flush; re-run idempotent; passwd_update
+      untouched; a password changed between preflight and write is not
+      overwritten; receipts are 0600 without hashes
   P4  login matrix: preserved password works for IMAP, SMTP AUTH and DAV on
       the ungated mailbox, a wrong one fails; the gated mailbox is denied on
       IMAP, POP3, SMTP and DAV; the shared mailbox is denied
@@ -63,10 +66,10 @@ from lab.mailcow_verify import MAILCOW_COMMIT  # noqa: E402
 import message_verify  # noqa: E402
 from policy import GATED_PROTOCOLS  # noqa: E402
 import restore_stage  # noqa: E402
+import hash_import  # noqa: E402
 
 HOST = "mail.lab.test"
 DOMAIN = "lab.test"
-HASH_RE = re.compile(r"^\{SHA512-CRYPT\}\$6\$(rounds=\d+\$)?[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{86}$")
 FETCH_FIELDS = "mailbox uid guid size.virtual flags hdr.message-id"
 
 
@@ -248,20 +251,87 @@ class Lab:
                    and state["force_pw_update"] == "1")
 
     # ---- P3 ------------------------------------------------------------
+    def miab_hash(self, password):
+        crypt = subprocess.run(["openssl", "passwd", "-6", "-stdin"], input=password + "\n",
+                               capture_output=True, text=True, check=True).stdout.strip()
+        return "{SHA512-CRYPT}" + crypt  # exactly the format MIAB stores (doveadm pw -s SHA512-CRYPT)
+
+    def private_json(self, path, data):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f)
+        return path
+
     def preserve_hashes(self):
-        dbroot = re.search(r"^DBROOT=(.+)$", (self.mc / "mailcow.conf").read_text(), re.M).group(1).strip()
-        for local in ("gated", "open"):
-            crypt = subprocess.run(["openssl", "passwd", "-6", "-stdin"], input=self.pw[local] + "\n",
-                                   capture_output=True, text=True, check=True).stdout.strip()
-            value = "{SHA512-CRYPT}" + crypt  # exactly the format MIAB stores (doveadm pw -s SHA512-CRYPT)
-            if not HASH_RE.match(value):
-                return self.check("P3", "hash_format", False)
-            sql = (f"UPDATE mailbox SET password='{value}' WHERE username='{local}@{DOMAIN}' "
-                   "AND authsource='mailcow';\n")
-            self.compose("exec", "-T", "-e", f"MYSQL_PWD={dbroot}", "mysql-mailcow", "mysql", "-u", "root",
-                         "mailcow", input_text=sql)
-        self.flush_auth_cache()
-        self.check("P3", "hashes_written_cache_flushed", True)
+        """Import MIAB-format hashes with the toolkit's guarded `hash-import` (hash_import.py)."""
+        import sqlite3
+        work = self.work / "hash-import"
+        work.mkdir(mode=0o700, exist_ok=True)
+        self.pw["import"] = secrets.token_urlsafe(18)
+        db = work / "users.sqlite"
+        with sqlite3.connect(db) as c:  # the MIAB users table columns hash_import reads
+            c.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, password TEXT)")
+            c.executemany("INSERT INTO users(email, password) VALUES (?, ?)",
+                          [(f"{local}@{DOMAIN}", self.miab_hash(self.pw[local])) for local in ("gated", "open", "import")])
+        c.close()
+        os.chmod(db, 0o600)
+        gated = dict({p: 0 for p in GATED_PROTOCOLS}, force_pw_update=1)
+
+        def action(local, params, status="proposed"):
+            return {"op": "create_mailbox", "object": f"{local}@{DOMAIN}", "status": status,
+                    "params": dict(params, credential="preserve_source_hash")}
+        good = self.private_json(work / "plan.json", {"actions": [
+            action("gated", gated), action("open", {"force_pw_update": 0}),
+            action("import", {"force_pw_update": 0}, status="needs_verification")]})  # not proposed: skipped
+        drift = self.private_json(work / "plan-drift.json", {"actions": [
+            action("open", {"force_pw_update": 0}), action("import", gated)]})  # import is not gated on target
+        receipts = work / "receipts"
+        hostname = hash_import.mailcow_hostname(self.mc)
+        self.check("P3", "lab_hostname_accepted", hash_import.check_lab_hostname(hostname) == HOST)
+
+        def run(plan_file, execute=False, target=None):
+            plan = hash_import.load_plan(plan_file)
+            hashes = hash_import.load_source_hashes(db, set(plan))
+            return hash_import.run(target or hash_import.ComposeTarget(self.mc), plan, hashes, receipts, execute)
+
+        def passwd_update(local):
+            rows = hash_import.ComposeTarget(self.mc).sql(
+                f"SELECT IFNULL(JSON_UNQUOTE(JSON_EXTRACT(attributes,'$.passwd_update')),'unset') "
+                f"FROM mailbox WHERE username='{local}@{DOMAIN}';\n")
+            return rows[0] if rows else None
+
+        before_pu = passwd_update("gated")
+        r = run(drift, execute=True)
+        self.check("P3", "drifted_gate_refuses_whole_run", r["refused"] == "preflight"
+                   and r["result_counts"].get("gate_state_differs_from_plan") == 1, counts=r["result_counts"])
+        self.expect("P3", "refused_run_wrote_nothing", self.imap, f"open@{DOMAIN}", self.pw["open"], "refused")
+        r = run(good)
+        self.check("P3", "preflight_only_by_default", r["result_counts"] == {"would_import": 2},
+                   counts=r["result_counts"])
+        r = run(good, execute=True)
+        self.check("P3", "imported_verified_and_flushed", r["result_counts"] == {"imported_verified": 2}
+                   and r["cache_flushed"], counts=r["result_counts"])
+        r = run(good, execute=True)
+        self.check("P3", "rerun_is_idempotent", r["result_counts"] == {"already_imported": 2},
+                   counts=r["result_counts"])
+        self.check("P3", "passwd_update_untouched", passwd_update("gated") == before_pu)
+
+        class UserChangesFirst(hash_import.ComposeTarget):
+            """Simulates a password change between preflight and write: the real CAS must not overwrite it."""
+            def swap(inner, address, value, fingerprint, expect):
+                inner.sql(f"UPDATE mailbox SET password='{{BLF-CRYPT}}changed-by-user' WHERE username='{address}';\n")
+                return super().swap(address, value, fingerprint, expect)
+        single = self.private_json(work / "plan-import.json", {"actions": [action("import", {"force_pw_update": 0})]})
+        r = run(single, execute=True, target=UserChangesFirst(self.mc))
+        rows = hash_import.ComposeTarget(self.mc).sql(
+            f"SELECT password='{{BLF-CRYPT}}changed-by-user' FROM mailbox WHERE username='import@{DOMAIN}';\n")
+        self.check("P3", "concurrent_change_not_overwritten", r["result_counts"] == {"changed_concurrently": 1}
+                   and r["stopped_early"] and rows == ["1"], counts=r["result_counts"])
+        receipt_modes = {oct(f.stat().st_mode & 0o777) for f in receipts.glob("hash-import-*.json")}
+        leaked = any(self.pw[k] in f.read_text() or "$6$" in f.read_text()
+                     for f in receipts.glob("hash-import-*.json") for k in ("gated", "open", "import"))
+        self.check("P3", "receipts_private_without_hashes", receipt_modes == {"0o600"} and not leaked,
+                   receipts=len(list(receipts.glob("hash-import-*.json"))))
 
     # ---- protocol probes ----------------------------------------------
     # Probes return (outcome, detail): "ok", "refused" (the server rejected the credentials) or

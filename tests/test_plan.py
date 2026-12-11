@@ -35,6 +35,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(a["create_domain", "one.invalid"]["status"], "exists_skip")
         self.assertEqual(a["create_domain", "two.invalid"]["status"], "needs_decision")
         self.assertEqual(a["create_domain", "two.invalid"]["params"]["maxquota"], "OPERATOR_INPUT_MIB")
+        self.assertEqual(a["create_domain", "two.invalid"]["params"]["restart_sogo"], 1)  # required for DAV/EAS
         self.assertNotIn(("create_domain", "split.invalid"), a)
         self.assertNotIn(("create_domain", "alias.invalid"), a)
         self.assertEqual(a["create_alias_domain", "alias.invalid"]["reason"],
@@ -170,6 +171,7 @@ class PlanTests(unittest.TestCase):
         a = self.by_object(p)
         self.assertEqual(a["create_domain", "two.invalid"]["status"], "proposed")
         self.assertEqual(a["create_domain", "two.invalid"]["params"]["maxquota"], 1024)
+        self.assertEqual(a["create_domain", "two.invalid"]["params"]["restart_sogo"], 1)
         bravo = a["create_mailbox", "bravo@one.invalid"]
         self.assertEqual((bravo["status"], bravo["reason"], bravo["params"]["account_class"],
                           bravo["params"]["force_pw_update"]),

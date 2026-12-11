@@ -31,6 +31,9 @@ Decisions file (private; placeholders only shown):
 
 ## Phases
 
+> **Required: create every mailcow domain with `restart_sogo=1`.** SOGo learns which domains exist only when its container starts, and `add/domain` restarts it only when `restart_sogo=1` is sent (the default is 0). Without the restart, CalDAV/CardDAV and ActiveSync answer **403 even for correct passwords** while IMAP, POP3 and SMTP work. If a domain was created without it, restart SOGo (`docker compose restart sogo-mailcow`) before testing DAV or EAS. The provisioning plan sets `restart_sogo: 1` on every `create_domain`. Evidence: [docs/MAILCOW-LAB.md](MAILCOW-LAB.md).
+
+
 0. **Preconditions.** Written approval for the rehearsal scope. A restore of current backups has been tested. The isolated lab target matches the planned production version. Synthetic test accounts exist.
 1. **Discover.** On each host, as root: `miabmig discover --role source` (MIAB) and `--role target` (mailcow), saved privately. They read fixed files and run allowlisted version commands only; the output has no host names, addresses, backup URLs or key material.
 1. **Snapshot.** Take consistent, read-only copies of `users.sqlite`, `mail/mailboxes`, `mail/sieve` and, if used, the Nextcloud database; save mailcow GET responses with a read-only API key. Keep everything in a private, access-restricted location.
