@@ -1,0 +1,442 @@
+"""P13 complete automated migration rehearsal and recovery tests against the mailcow lab (synthetic only).
+
+Flow, using the toolkit's own planners and command templates:
+  1. a MIAB-layout source (users.sqlite with SHA512-CRYPT hashes, aliases with
+     permitted_senders, Maildirs under mail/mailboxes/<domain>/<user> served by
+     a private Dovecot 2.3) and a fresh capture of mailcow;
+  2. `plan.build_plan` with a private policy and operator inputs, and
+     `sync_plan.build_sync_plan` with the default transport (ssh-dsync-push);
+  3. a lab harness applies the provisioning plan through the API (the toolkit
+     has no apply step): domain, staged mailboxes (active=2) with preserved
+     hashes sent pre-hashed, aliases, send-as permissions;
+  4. the rendered push templates run over real SSH into a forced command on
+     the mailcow host; message-level verification after every sync;
+  5. recovery: an initial copy killed mid-transfer resumes with the
+     incremental template; a sync with the transport down fails without
+     changing the target and succeeds once it is back; re-plan after apply is
+     all exists_skip;
+  6. cutover: activation, mail on both sides, final sync, verification;
+     credential gate: forced change, gate-status, access-restore;
+     alias delivery and send-as on the migrated domain.
+Everything is random per run and never printed.
+"""
+import datetime
+import email.utils
+import json
+import os
+from pathlib import Path
+import secrets
+import shlex
+import shutil
+import signal
+import smtplib
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import access_restore  # noqa: E402
+import capture_target  # noqa: E402
+import credential_gate  # noqa: E402
+from lab.dovecot_lab import DovecotLab  # noqa: E402
+import message_verify  # noqa: E402
+import plan as planner  # noqa: E402
+import policy as policy_mod  # noqa: E402
+import sync_plan  # noqa: E402
+
+PHASE = "P13"
+RDOM = "rh.test"
+MIAB_SCHEMA = """
+CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE,
+  password TEXT NOT NULL, extra, privileges TEXT NOT NULL DEFAULT '', quota TEXT NOT NULL DEFAULT '0');
+CREATE TABLE aliases (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL UNIQUE,
+  destination TEXT NOT NULL, permitted_senders TEXT);
+CREATE TABLE auto_aliases (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL UNIQUE,
+  destination TEXT NOT NULL, permitted_senders TEXT);
+"""  # upstream MIAB schema (setup/mail-users.sh)
+
+
+class MiabDovecot(DovecotLab):
+    """DovecotLab with MIAB's mail layout: STORAGE_ROOT/mail/mailboxes/<domain>/<local> is the Maildir."""
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.mailboxes = self.root / "mail" / "mailboxes"
+        self.mailboxes.mkdir(parents=True, exist_ok=True)
+        for p in (self.root / "mail", self.mailboxes):
+            os.chmod(p, 0o755)
+        self.conf.write_text(self.conf.read_text().replace("mail_location = maildir:~/Maildir",
+                                                           "mail_location = maildir:~"))
+
+    def _write_users(self):
+        lines = [f"{u}:{pw}:{self.vmail.pw_uid}:{self.vmail.pw_gid}::{self._home(u)}"
+                 for u, pw in self.users.items()]
+        (self.root / "users").write_text("\n".join(lines) + "\n")
+
+    def _home(self, user):
+        local, dom = user.split("@")
+        return self.root / "mail" / "mailboxes" / dom / local
+
+    def add_user(self, user, password_field="{PLAIN}synthetic", create_maildir=True):
+        home = self._home(user)
+        for sub in ("cur", "new", "tmp"):
+            (home / sub).mkdir(parents=True, exist_ok=True)
+        os.chmod(home.parent, 0o755)
+        subprocess.run(["chown", "-R", f"{self.vmail.pw_uid}:{self.vmail.pw_gid}", str(home)], check=True)
+        self.users[user] = password_field
+        self._write_users()
+        return home
+
+
+def message(tag, size=0):
+    body = (f"body {tag}\r\n" + ("x" * 76 + "\r\n") * (size // 78)) if size else f"body {tag}\r\n"
+    return (f"From: s@synth.invalid\r\nTo: x@{RDOM}\r\nSubject: {tag}\r\nMessage-ID: <{tag}@synth.invalid>\r\n"
+            f"Date: {email.utils.formatdate(0)}\r\n\r\n{body}").encode()
+
+
+class Rig:
+    """sshd on 127.0.0.1:22 (the runner's own SSH is disabled) with a push forced command into dovecot-mailcow."""
+
+    def __init__(self, lab, root, accounts):
+        self.lab, self.root = lab, root
+        root.mkdir(mode=0o755)
+        self.keys = root / "keys"
+        self.keys.mkdir(mode=0o700)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "rehearsal", "-f",
+                        str(self.keys / "push")], check=True)
+        hostkey = root / "host_key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(hostkey)], check=True)
+        self.wrapper = Path("/usr/local/sbin/miab-rehearsal-dsync-forced-command")
+        shutil.copy(ROOT / "contrib" / "dsync_forced_command.py", self.wrapper)
+        os.chmod(self.wrapper, 0o755)
+        self.allow = root / "allow.json"
+        expires = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=2)).isoformat()
+        self.allow.write_text(json.dumps({"expires": expires, "accounts": sorted(accounts)}))
+        os.chmod(self.allow, 0o600)
+        (root / "authorized_keys").write_text(
+            f'restrict,from="127.0.0.1",command="{sys.executable} {self.wrapper} --allowlist {self.allow} '
+            f'--mailcow-dir {lab.mc} --docker {shutil.which("docker")}" '
+            f'{(self.keys / "push.pub").read_text().strip()}\n')
+        os.chmod(root / "authorized_keys", 0o600)
+        self.config = root / "sshd_config"
+        self.config.write_text(f"""Port 22
+ListenAddress 127.0.0.1
+HostKey {hostkey}
+PidFile {root}/sshd.pid
+AuthorizedKeysFile {root}/authorized_keys
+PermitRootLogin forced-commands-only
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowUsers root
+StrictModes yes
+UsePAM no
+X11Forwarding no
+AllowTcpForwarding no
+""")
+        self.known = root / "known_hosts"
+        self.known.write_text("127.0.0.1 " + " ".join((root / "host_key.pub").read_text().split()[:2]) + "\n")
+        Path("/run/sshd").mkdir(exist_ok=True)
+        self.start()
+
+    def start(self):
+        subprocess.run(["/usr/sbin/sshd", "-f", str(self.config)], check=True)
+        time.sleep(1)
+
+    def stop(self):
+        pid = self.root / "sshd.pid"
+        if pid.exists():
+            subprocess.run(["kill", pid.read_text().strip()], check=False)
+            for _ in range(50):
+                if not pid.exists():
+                    break
+                time.sleep(0.1)
+
+    def render(self, template, account):
+        """The toolkit's template with lab values; doveadm gets the source Dovecot's config."""
+        text = template.format(ACCOUNT=shlex.quote(account), KEY_FILE=shlex.quote(str(self.keys / "push")),
+                               KNOWN_HOSTS=shlex.quote(str(self.known)), TARGET_SSH_USER="root",
+                               TARGET_HOST="127.0.0.1")
+        argv = shlex.split(text)
+        assert argv[0] == "doveadm"
+        return argv
+
+    def close(self):
+        self.stop()
+        self.wrapper.unlink(missing_ok=True)
+        shutil.rmtree(self.keys, ignore_errors=True)
+
+
+def run(lab, fetch_fields, host, base_domain):
+    check = lambda name, ok, **d: lab.check(PHASE, name, ok, **d)  # noqa: E731
+    work = lab.work / "rehearsal"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(mode=0o700)
+    users = {f"h1@{RDOM}": "human", f"h2@{RDOM}": "human", f"svc@{RDOM}": "service"}
+    pw = {u: secrets.token_urlsafe(18) for u in users}
+    lab.pw.update({f"rehearsal:{u}": v for u, v in pw.items()})  # redacted from the report
+    hashes = {u: lab.miab_hash(pw[u]) for u in users}
+    lab.src_hash.update({f"rehearsal:{u}": h for u, h in hashes.items()})  # redacted from the report
+
+    # 1. Source.
+    srcroot = Path("/var/lib/miab-rehearsal-src")
+    shutil.rmtree(srcroot, ignore_errors=True)
+    src = MiabDovecot(srcroot)
+    for u in users:
+        src.add_user(u)
+    src.start()
+    db = work / "users.sqlite"
+    with sqlite3.connect(db) as c:
+        c.executescript(MIAB_SCHEMA)
+        c.executemany("INSERT INTO users(email,password,quota) VALUES (?,?,?)",
+                      [(u, hashes[u], "256M") for u in users])
+        c.executemany("INSERT INTO aliases(source,destination,permitted_senders) VALUES (?,?,?)", [
+            (f"team@{RDOM}", f"h1@{RDOM},h2@{RDOM}", None),
+            (f"info@{RDOM}", f"h1@{RDOM}", f"h2@{RDOM}")])
+    c.close()
+    os.chmod(db, 0o600)
+    h1, h2, svc = f"h1@{RDOM}", f"h2@{RDOM}", f"svc@{RDOM}"
+    for u in (h1, svc):
+        for n in range(1, 6):
+            src.deliver(u, message(f"{u.split('@')[0]}-{n}"))
+        src.deliver(u, message(f"{u.split('@')[0]}-sent"), folder="Sent")
+        src.doveadm("flags", "add", "-u", u, "\\Seen \\Flagged", "mailbox", "INBOX", "uid", "1")
+    big = 400
+    for n in range(big):  # large enough that an initial copy can be interrupted
+        src.deliver(h2, message(f"h2-{n}", size=48000))
+    check("source_ready", len(src.export(h2).splitlines()) == big)
+
+    def capture(name):
+        cap = work / name
+        capture_target.capture(f"https://{host}", lab.api_key, cap,
+                               opener=lambda req, timeout: urllib.request.urlopen(req, timeout=timeout,
+                                                                                  context=lab.tls()))
+        return cap
+
+    # 2. Plans.
+    pol_file = work / "policy.json"
+    pol_file.write_text(json.dumps({"accounts": {svc: {"class": "service", "rotation_plan_ref": "lab"}}}))
+    pol = policy_mod.load_policy(pol_file)
+    inputs = {"domains": {RDOM: {"maxquota_mib": 1024, "defquota_mib": 256, "quota_mib": 4096,
+                                 "mailboxes": 10, "aliases": 10}}, "sender_acl_remove": []}
+    cap0 = capture("cap0")
+    prov = planner.build_plan(db, cap0, domains=[RDOM], policy=pol, inputs=inputs)
+    st = {(a["op"], a["object"]): a for a in prov["actions"]}
+    check("plan_domain_and_humans_proposed", st[("create_domain", RDOM)]["status"] == "proposed"
+          and all(st[("create_mailbox", u)]["status"] == "proposed" for u in (h1, h2))
+          and all(st[("create_mailbox", u)]["params"]["credential"] == "preserve_source_hash" for u in (h1, h2)))
+    check("plan_service_needs_verification", st[("create_mailbox", svc)]["status"] == "needs_verification")
+    check("plan_humans_gated_and_webmail_locked", all(
+        st[("create_mailbox", u)]["params"].get("protocol_gate") and st[("create_mailbox", u)]["params"]["sogo_access"] == 0
+        for u in (h1, h2)))
+    sync = sync_plan.build_sync_plan(db, cap0, src.mailboxes, domains=[RDOM])
+    items = {i["account"]: i for i in sync["accounts"]}
+    check("sync_plan_default_push_and_initial_backup", sync["transport"] == "ssh-dsync-push" and all(
+        items[u]["phases"][0]["method"] == "dsync_backup" and items[u]["phases"][0]["transport"] == "ssh-dsync-push"
+        for u in users), statuses=sorted({i["status"] for i in items.values()}))
+
+    # 3. Apply.
+    applied = apply_plan(lab, prov, hashes)
+    check("apply_all_actions_succeeded", applied and all(applied.values()),
+          applied=sum(applied.values()), attempted=len(applied))
+    state, _ = lab.api().mailbox(h1)
+    check("staged_mailboxes_login_disabled", state["active"] == "2" and state["force_pw_update"] == "1"
+          and state["sogo_access"] == "0")
+    replan = planner.build_plan(db, capture("cap1"), domains=[RDOM], policy=pol, inputs=inputs)
+    rest = {a["status"] for a in replan["actions"]}
+    check("replan_after_apply_all_exists_skip", rest == {"exists_skip"}, statuses=sorted(rest))
+
+    # 4. Sync over real SSH with the toolkit's templates.
+    rig = Rig(lab, Path("/var/lib/miab-rehearsal-ssh"), users)
+    try:
+        def go(account, phase_index, timeout=900):
+            argv = rig.render(items[account]["phases"][phase_index]["command_template"], account)
+            argv = [argv[0], "-c", str(src.conf)] + argv[1:]
+            return subprocess.run(argv, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+
+        def target(account):
+            return lab.dovecot("doveadm", "-f", "tab", "fetch", "-u", account, fetch_fields, "all",
+                               check=False).stdout
+
+        def compare(account, drop=()):
+            t = "".join(line + "\n" for line in target(account).splitlines() if not any(d in line for d in drop))
+            d = Path(tempfile.mkdtemp(prefix="rh-"))
+            (d / "s").mkdir()
+            (d / "t").mkdir()
+            (d / "s" / "a.tsv").write_text(src.export(account))
+            (d / "t" / "a.tsv").write_text(t)
+            summary = message_verify.compare_dirs(d / "s", d / "t")[0]
+            shutil.rmtree(d, ignore_errors=True)
+            return summary
+
+        for u in (h1, svc):
+            r = go(u, 0)
+            sm = compare(u)
+            check(f"initial_backup_{u.split('@')[0]}", r.returncode == 0 and sm["verdict"] == "consistent_messages"
+                  and sm["messages_compared"] == 6, rc=r.returncode, verdict=sm["verdict"])
+
+        # Recovery A: initial copy killed mid-transfer, then the incremental template.
+        argv = rig.render(items[h2]["phases"][0]["command_template"], h2)
+        proc = subprocess.Popen([argv[0], "-c", str(src.conf)] + argv[1:], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        time.sleep(1.5)
+        killed = proc.poll() is None
+        if killed:
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        partial = len(target(h2).splitlines())
+        interrupted = killed and partial < big
+        lab.report.setdefault("notes", []).append(
+            f"P13 interruption: killed={killed} target_messages_after_kill={partial}/{big}")
+        if not interrupted:
+            lab.report.setdefault("skipped", []).append(
+                {"phase": PHASE, "check": "interrupted_initial_copy_resumes",
+                 "reason": "the copy finished before it could be interrupted"})
+        deadline = time.time() + 300
+        r = go(h2, 1)
+        while r.returncode != 0 and time.time() < deadline:  # a killed dsync can leave a lock behind
+            time.sleep(10)
+            r = go(h2, 1)
+        sm = compare(h2)
+        if interrupted:
+            check("interrupted_initial_copy_resumes", r.returncode == 0 and sm["verdict"] == "consistent_messages"
+                  and sm["messages_compared"] == big and len(target(h2).splitlines()) == big,
+                  rc=r.returncode, verdict=sm["verdict"], partial_before=partial,
+                  **{k: sm.get(k, 0) for k in ("missing_on_target", "uid_changed", "extra_on_target")})
+        else:
+            check("h2_copy_complete", r.returncode == 0 and sm["verdict"] == "consistent_messages")
+
+        # Recovery B: transport down.
+        src.deliver(h1, message("h1-6"))
+        before = target(h1)
+        rig.stop()
+        r = go(h1, 1, timeout=120)
+        check("transport_down_sync_fails_target_unchanged", r.returncode != 0 and target(h1) == before,
+              rc=r.returncode)
+        rig.start()
+        r = go(h1, 1)
+        sm = compare(h1)
+        check("transport_back_sync_succeeds", r.returncode == 0 and sm["verdict"] == "consistent_messages"
+              and sm["messages_compared"] == 7, rc=r.returncode, verdict=sm["verdict"])
+
+        # 6. Cutover: activate, mail arrives on mailcow (new MX) while the source still has a late message.
+        r = lab.post("/api/v1/edit/mailbox", {"items": sorted(users), "attr": {"active": "1"}})
+        state, _ = lab.api().mailbox(h1)
+        check("activation_only_changes_active", state["active"] == "1" and state["force_pw_update"] == "1"
+              and state["imap_access"] == "0" and state["sogo_access"] == "0")
+        src.deliver(h1, message("h1-late-on-source"))
+        mid = submit(lab, f"ann@{base_domain}", lab.pw["alias"], [h1], "after-mx")
+        got = wait_for(lab, h1, mid)
+        check("post_cutover_mail_delivered_to_mailcow", got)
+        r = go(h1, 2)
+        sm = compare(h1, drop=("after-mx",))
+        check("final_sync_complete_and_new_mail_kept", r.returncode == 0 and not any(
+              sm.get(k, 0) for k in ("missing_on_target", "size_mismatch", "flag_mismatch", "message_id_mismatch"))
+              and sm["messages_compared"] == 8 and mid.strip("<>") in target(h1),
+              rc=r.returncode, uid_changed=sm.get("uid_changed", 0))
+        for u in (h2, svc):
+            r = go(u, 2)
+            sm = compare(u)
+            check(f"final_sync_{u.split('@')[0]}", r.returncode == 0 and sm["verdict"] == "consistent_messages",
+                  rc=r.returncode, verdict=sm["verdict"])
+    finally:
+        rig.close()
+        src.stop()
+
+    # Credentials: preserved password is gated; forced change; release (protocols and webmail).
+    lab.flush_auth_cache()
+    lab.expect(PHASE, "preserved_password_gated_imap_refused", lab.imap, h1, pw[h1], "refused")
+    before_change = lab.sql_now()
+    new = secrets.token_urlsafe(18)
+    lab.pw["rehearsal_new"] = new
+    check("forced_change_with_preserved_password", lab.ui_change(h1, pw[h1], new))
+    gate_dir = Path(tempfile.mkdtemp(prefix="rh-gate-"))
+    cap = capture("cap-gate")
+    summary, details = credential_gate.evaluate(prov, json.loads((cap / "mailbox_all.json").read_text()),
+                                                changed_after=before_change)
+    by = {d["object"]: d for d in details}
+    check("gate_status_h1_release_candidate_h2_pending", by[h1]["state"] == "release_candidate"
+          and by[h2]["state"] == "pending_change" and by[h1]["proposed_action"]["params"].get("sogo_access") == 1,
+          states=summary["state_counts"])
+    result = access_restore.run(lab.api(), [(h1, list(by[h1]["proposed_action"]["params"]))], gate_dir / "r",
+                                execute=True)
+    check("access_restore_h1_verified", result["result_counts"] == {"enabled_verified": 1})
+    lab.flush_auth_cache()
+    lab.expect(PHASE, "released_new_password_imap_ok", lab.imap, h1, new, "ok")
+    lab.expect(PHASE, "released_old_password_refused", lab.imap, h1, pw[h1], "refused")
+    lab.expect(PHASE, "h2_still_gated", lab.imap, h2, pw[h2], "refused")
+    shutil.rmtree(gate_dir, ignore_errors=True)
+
+    # Aliases on the migrated domain.
+    mid = submit(lab, f"ann@{base_domain}", lab.pw["alias"], [f"team@{RDOM}"], "team")
+    check("migrated_alias_delivers_to_both", wait_for(lab, h1, mid) and wait_for(lab, h2, mid))
+    try:
+        mid = submit(lab, h1, new, [f"ann@{base_domain}"], "send-as-info", sender=f"info@{RDOM}")
+        refused = False
+    except smtplib.SMTPException:
+        refused = True
+    check("send_as_alias_with_permitted_senders_refused_for_destination", refused)
+    shutil.rmtree(srcroot, ignore_errors=True)
+
+
+def submit(lab, user, password, rcpts, tag, sender=None):
+    mid = f"<rh-{tag}-{secrets.token_hex(4)}@synth.invalid>"
+    sender = sender or user
+    body = (f"From: {sender}\r\nTo: {', '.join(rcpts)}\r\nSubject: {tag}\r\nMessage-ID: {mid}\r\n"
+            f"Date: {email.utils.formatdate()}\r\n\r\nbody {tag}\r\n")
+    with smtplib.SMTP("127.0.0.1", 587, timeout=30) as c:
+        c.starttls(context=lab._loose())
+        c.login(user, password)
+        c.sendmail(sender, rcpts, body)
+    return mid
+
+
+def wait_for(lab, user, mid, timeout=90):
+    end = time.time() + timeout
+    while time.time() < end:
+        if mid in lab.dovecot("doveadm", "-f", "tab", "fetch", "-u", user, "hdr.message-id", "all",
+                              check=False).stdout:
+            return True
+        time.sleep(3)
+    return False
+
+
+def apply_plan(lab, prov, hashes):
+    """Lab harness for the provisioning plan (not a toolkit apply step)."""
+    applied = {}
+    for a in prov["actions"]:
+        if a["status"] not in ("proposed", "needs_verification"):
+            continue
+        prm = dict(a["params"])
+        if a["op"] == "create_domain":
+            r = lab.post("/api/v1/add/domain", {k: str(v) for k, v in prm.items()})
+            lab.wait_sogo()
+        elif a["op"] == "create_mailbox":
+            cred = prm.get("credential")
+            if cred == "preserve_source_hash":
+                secret = hashes[a["object"]]  # pre-hashed API password, stored verbatim (lab P8)
+            else:
+                secret = secrets.token_urlsafe(24)  # never stored; rotation is coordinated separately
+            body = {"local_part": prm["local_part"], "domain": prm["domain"], "name": prm["local_part"],
+                    "quota": str(prm["quota"]), "active": str(prm["active"]), "password": secret,
+                    "password2": secret, "force_pw_update": str(prm["force_pw_update"])}
+            body.update({k: str(prm[k]) for k in policy_mod.RELEASE_FLAGS if k in prm})
+            r = lab.post("/api/v1/add/mailbox", body)
+        elif a["op"] == "create_alias":
+            r = lab.post("/api/v1/add/alias", {k: str(v) for k, v in prm.items()})
+        elif a["op"] == "create_alias_domain":
+            r = lab.post("/api/v1/add/alias-domain", {k: str(v) for k, v in prm.items()})
+        elif a["op"] == "edit_mailbox_sender_acl":
+            cur = lab.api()._call("GET", f"/api/v1/get/mailbox/{urllib.parse.quote(prm['mailbox'])}")
+            acl = sorted(set(cur.get("sender_acl") or []) | {prm["add_sender_acl"]})
+            r = lab.post("/api/v1/edit/mailbox", {"items": [prm["mailbox"]], "attr": {"sender_acl": acl}})
+        else:
+            continue
+        entries = r if isinstance(r, list) else [r]
+        applied[(a["op"], a["object"])] = all(isinstance(e, dict) and e.get("type") == "success" for e in entries)
+    return applied
