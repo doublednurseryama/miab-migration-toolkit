@@ -386,6 +386,23 @@ def run(lab, fetch_fields, host, base_domain):
               sm.get(k, 0) for k in ("missing_on_target", "size_mismatch", "flag_mismatch", "message_id_mismatch"))
               and sm["messages_compared"] == 8 and mid.strip("<>") in target(h1),
               rc=r.returncode, uid_changed=sm.get("uid_changed", 0))
+        # Cutover rollback (owner decision in production): mail that reached mailcow after the MX switch and
+        # a flag set on mailcow go back to the source with the plan's reverse template; mailcow is unchanged.
+        lab.dovecot("doveadm", "flags", "add", "-u", h1, "\\Answered", "mailbox", "INBOX", "header",
+                    "Message-ID", mid, check=False)
+        on_mailcow = target(h1)
+        argv = rig.render(items[h1]["rollback"]["command_template"], h1)
+        r = subprocess.run([argv[0], "-c", str(src.conf)] + argv[1:], capture_output=True, timeout=900,
+                           stdin=subprocess.DEVNULL)
+        back = src.export(h1)
+        line = next((x for x in back.splitlines() if mid.strip("<>") in x), "")
+        check("rollback_reverse_sync_brings_post_cutover_mail_back", r.returncode == 0 and bool(line)
+              and "\\Answered" in line, rc=r.returncode)
+        check("rollback_reverse_sync_leaves_mailcow_unchanged", target(h1) == on_mailcow)
+        sm = compare(h1)
+        check("after_rollback_source_and_mailcow_match", sm["messages_compared"] == 9 and not any(
+              sm.get(k, 0) for k in ("missing_on_target", "size_mismatch", "flag_mismatch", "message_id_mismatch")),
+              messages=sm["messages_compared"], uid_changed=sm.get("uid_changed", 0))
         for u in (h2, svc):
             r = go(u, 2)
             sm = compare(u)

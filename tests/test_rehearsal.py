@@ -34,3 +34,18 @@ class RehearsalHarnessTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RollbackPhaseTests(unittest.TestCase):
+    def test_reverse_templates_and_profiles(self):
+        push = sync_plan.rollback_phase("ssh-dsync-push")
+        self.assertTrue(push["optional"])
+        self.assertTrue(push["command_template"].startswith("doveadm sync -1 -R -u {ACCOUNT} ssh"))
+        pull = sync_plan.rollback_phase("ssh-dsync")
+        self.assertTrue(pull["command_template"].startswith("doveadm sync -1 -u {ACCOUNT} ssh"))
+        self.assertIn("{SOURCE_HOST}", pull["command_template"])
+        self.assertEqual(sync_plan.rollback_phase("hybrid-push")["transport"], "ssh-dsync-push")
+        for profile in ("staged-maildir", "backup-restore"):
+            self.assertIsNone(sync_plan.rollback_phase(profile))  # no live path back to the source
+        argv = RehearsalHarnessTests().rig().render(push["command_template"], "a@one.invalid")
+        self.assertEqual(argv[:6], ["doveadm", "sync", "-1", "-R", "-u", "a@one.invalid"])
