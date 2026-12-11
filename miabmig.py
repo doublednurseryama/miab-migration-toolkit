@@ -1,7 +1,7 @@
 """MIAB -> mailcow migration toolkit: single entry point (read-only, offline).
 
 Subcommands forward to the individual tools:
-  inventory, target, storage, compat, plan, sync-plan, verify, diff, nextcloud, gate, capture
+  inventory, target, storage, compat, plan, sync-plan, verify, verify-messages, diff, nextcloud, gate, capture
 plus:
   run    run every applicable read-only step into a new private run directory
   guide  ask for the inputs interactively, confirm, then do `run`
@@ -25,6 +25,7 @@ import compat
 import diff_runs
 import gates
 import inventory
+import message_verify
 import nextcloud_inventory
 import plan
 import storage_inventory
@@ -39,7 +40,7 @@ FORWARD = {
     "inventory": inventory.main, "target": target_inventory.main, "storage": storage_inventory.main,
     "compat": compat.main, "plan": plan.main, "sync-plan": sync_plan.main, "verify": verify_sync.main,
     "diff": diff_runs.main, "nextcloud": nextcloud_inventory.main, "gate": gates.main,
-    "capture": capture_target.main,
+    "capture": capture_target.main, "verify-messages": message_verify.main,
 }
 
 

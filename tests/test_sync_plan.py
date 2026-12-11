@@ -61,7 +61,7 @@ class SyncPlanTests(unittest.TestCase):
         self.assertEqual(bravo["status"], "needs_decision")
         self.assertIn("source_exceeds_quota", bravo["reasons"])
         self.assertEqual(bravo["phases"][0]["method"], "dsync_backup")
-        self.assertIn("zero messages", bravo["phases"][0]["guard"][0])
+        self.assertIn("must not exist yet", bravo["phases"][0]["guard"][0])
         self.assertEqual(i["charlie@one.invalid"]["status"], "blocked")
         self.assertEqual(i["delta@two.invalid"]["reasons"],
                          ["target_mailbox_not_ready", "no_source_maildir"])
@@ -75,7 +75,8 @@ class SyncPlanTests(unittest.TestCase):
     def test_existing_empty_target_and_warnings(self):
         plan = build_sync_plan(self.db, self.open_api, self.mail, domains=["one.invalid"])
         i = self.items(plan)
-        self.assertEqual(i["alpha@one.invalid"]["phases"][0]["method"], "dsync_backup")
+        self.assertEqual(i["alpha@one.invalid"]["phases"][0]["method"], "dsync_sync_one_way")
+        self.assertIn("existing_empty_target_uses_one_way_sync", i["alpha@one.invalid"]["warnings"])
         charlie = i["charlie@one.invalid"]
         self.assertEqual(charlie["status"], "ready_for_review")
         self.assertEqual(charlie["quota_bytes"], 2048 * MIB)

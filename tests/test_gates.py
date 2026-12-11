@@ -49,11 +49,15 @@ class GateTests(unittest.TestCase):
         self.decisions.write_text(json.dumps(DECISIONS))
         self.verify = self.dir / "verify.json"
         self.verify.write_text(json.dumps({"summary": {"verdict": "consistent_metadata"}, "details": []}))
+        self.messages = self.dir / "messages.json"
+        self.messages.write_text(json.dumps({"summary": {"verdict": "consistent_messages", "messages_compared": 4}}))
 
     def test_all_pass_still_needs_human(self):
         run = fake_run(self.dir / "run", CLEAN)
-        r = evaluate(run, self.decisions, self.verify)
+        r = evaluate(run, self.decisions, self.verify, message_details=self.messages)
         self.assertEqual({g["status"] for g in r["gates"]}, {"pass"})
+        self.assertEqual(len(r["gates"]), 7)
+        self.assertEqual(evaluate(run, self.decisions, self.verify)["overall"], "no_go")
         self.assertEqual(r["overall"], "go_pending_human_approval")
         self.assertTrue(r["human_approval_required"])
         self.assertFalse(r["migration_ready"])
@@ -97,7 +101,8 @@ class GateTests(unittest.TestCase):
         run = fake_run(self.dir / "run", CLEAN)
         cli = lambda *a: subprocess.run([sys.executable, str(ROOT / "miabmig.py"), "gate", *map(str, a)],
                                         capture_output=True, text=True, cwd=ROOT)
-        self.assertEqual(cli(run, "--decisions", self.decisions, "--verify-details", self.verify).returncode, 0)
+        self.assertEqual(cli(run, "--decisions", self.decisions, "--verify-details", self.verify,
+                             "--message-details", self.messages).returncode, 0)
         self.assertEqual(cli(run).returncode, 1)
         (run / "sync_plan.json").write_text("{}")
         self.assertEqual(cli(run).returncode, 4)

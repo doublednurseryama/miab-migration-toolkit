@@ -8,15 +8,38 @@ Status: design plus an offline plan generator (`sync_plan.py`). Nothing in this 
 - `doveadm backup` makes the destination match the source and deletes destination-only mail and folders. `doveadm sync -1` is the documented choice when the destination may already hold new mail. Both can be rerun for incremental updates.
 - UIDs, UIDVALIDITY, flags and subscriptions must be preserved and verified on test accounts. Lost UIDs make clients download everything again.
 
+## Lab evidence (isolated Dovecot 2.3.21, `tests/test_lab_dovecot.py`, synthetic accounts)
+
+- `doveadm sync -1 -R -u <target> <remote command>` through the forced-command wrapper copies all messages with the same UIDs, GUIDs, virtual sizes, flags and Message-IDs. It keeps mail that exists only on the destination.
+- `doveadm backup -R` mirrors the source **only into a destination whose mail storage has never been created**. It fails ("INBOX can't be deleted") when the destination INBOX already exists, even empty and auto-created, and after independent destination writes, where it can leave partial state. So backup is allowed only for planned, never-used mailboxes on an isolated target, and never after any one-way sync.
+- The forced-command wrapper refuses an account that is not on its allowlist; no mail is copied.
+- Dovecot verifies a preserved `{SHA512-CRYPT}` hash in a passwd-file passdb (right password accepted, wrong refused). This says nothing yet about mailcow's MySQL passdb, SOGo or `force_pw_update`.
+
+## Native dsync over SSH (default transport)
+
+The target Dovecot pulls with `doveadm sync -1 -R -u {ACCOUNT} ssh … {SOURCE_SSH_USER}@{SOURCE_HOST} doveadm dsync-server -u {ACCOUNT}`. On mailcow, run it inside the Dovecot container (`docker compose exec -T dovecot-mailcow …`) with the key and `known_hosts` mounted read-only. SSH runs with `BatchMode`, `IdentitiesOnly` and strict host-key checking.
+
+On the source (only after approval), a dedicated key is restricted in `authorized_keys`:
+
+```
+restrict,from="<target address>",command="/usr/local/sbin/dsync-forced-command --allowlist /etc/dsync-migration/allowlist.json" ssh-ed25519 <key> migration-<date>
+```
+
+`contrib/dsync_forced_command.py` accepts only `doveadm dsync-server -u <account>` for accounts on an allowlist that is owner-controlled and not group/world-writable, with an expiry time (`{"expires": "<ISO time with zone>", "accounts": [...]}`), and execs doveadm without a shell. Remove the key and the allowlist after the migration. The staged-Maildir copy (`--transport staged-maildir`) remains the fallback.
+
+## Message-level verification
+
+On each side, export per account with that side's Dovecot: `doveadm -f tab fetch -u {ACCOUNT} "mailbox uid guid size.virtual flags hdr.message-id" all`. Then compare with `miabmig verify-messages --source-dir … --target-dir …`. Messages are matched by mailbox and UID, then by GUID. Virtual size (the plaintext size, so mailcow's encryption doesn't affect it), flags and hashed Message-IDs are compared. Gate G7 requires the verdict `consistent_messages`.
+
 ## Phases (per account)
 
 | Phase | Method | Guard |
 |---|---|---|
-| initial | `doveadm backup` **only** when the target mailbox is new or reported at 0 messages; otherwise `doveadm sync -1` | Re-check emptiness immediately before the run; consistent source snapshot |
+| initial | `doveadm backup` **only** for a planned mailbox whose storage has never been created, on an isolated target; otherwise `doveadm sync -1` | Destination storage must not exist; no deliveries or logins until the copy completes; consistent source snapshot |
 | incremental (repeatable) | `doveadm sync -1` | Fresh source snapshot; compare counts after each run |
 | final | `doveadm sync -1` | After the MX cutover, once the source has stopped receiving mail; verify on test logins |
 
-An unknown target message count never allows `backup`.
+An existing target mailbox (even empty) never gets `backup`; an unknown target message count adds a warning.
 
 ## Account status
 

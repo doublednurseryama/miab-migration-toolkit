@@ -41,7 +41,7 @@ def _decisions(path):
     return not missing, {"missing_or_incomplete": missing}
 
 
-def evaluate(run_dir, decisions=None, verify_details=None, key=None):
+def evaluate(run_dir, decisions=None, verify_details=None, key=None, message_details=None):
     manifest, data = load_run(run_dir, key)
     gates = []
     failed_steps = [s["step"] for s in manifest.get("steps", []) if s.get("result") == "failed"]
@@ -96,6 +96,12 @@ def evaluate(run_dir, decisions=None, verify_details=None, key=None):
         gates.append(_gate("G6_post_sync_metadata_consistent",
                            summary.get("verdict") == "consistent_metadata",
                            verdict=summary.get("verdict")))
+    if message_details is None:
+        gates.append(_gate("G7_message_level_consistent", None, reason="no message verification details"))
+    else:
+        summary = json.loads(Path(message_details).read_text(encoding="utf-8")).get("summary", {})
+        gates.append(_gate("G7_message_level_consistent", summary.get("verdict") == "consistent_messages",
+                           verdict=summary.get("verdict"), messages_compared=summary.get("messages_compared")))
     all_pass = all(g["status"] == "pass" for g in gates)
     return {"schema_version": 1, "scope": "advisory-go-no-go", "gates": gates,
             "manifest_authenticated": key is not None,
@@ -109,10 +115,11 @@ def main(argv=None):
     parser.add_argument("--decisions", type=Path, help="Operator decisions JSON (see docs/RUNBOOK.md)")
     parser.add_argument("--verify-details", type=Path, help="verify_sync.py --out file")
     parser.add_argument("--manifest-key", type=Path, help="Private HMAC key; require a signed manifest")
+    parser.add_argument("--message-details", type=Path, help="message_verify.py --out file")
     args = parser.parse_args(argv)
     try:
         key = load_key(args.manifest_key) if args.manifest_key else None
-        result = evaluate(args.run_dir, args.decisions, args.verify_details, key)
+        result = evaluate(args.run_dir, args.decisions, args.verify_details, key, args.message_details)
     except IntegrityError as exc:
         print(f"Integrity failure: {exc}.", file=sys.stderr)
         return 4

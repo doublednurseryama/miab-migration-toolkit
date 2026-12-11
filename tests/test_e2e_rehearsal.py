@@ -73,7 +73,19 @@ class RehearsalTests(unittest.TestCase):
         summary, details = compare_trees(self.mail, target_vmail)
         verify = self.dir / "verify.json"
         write_private({"summary": summary, "details": details}, verify)
-        return run, gates.evaluate(run, self.decisions, verify)
+        # Message-level exports as the two Dovecots would produce them (format proven in the lab tests).
+        exports = self.dir / "exports"
+        for side in ("s", "t"):
+            (exports / side).mkdir(parents=True, exist_ok=True)
+            for user in ("alpha@one.invalid", "bravo@one.invalid"):
+                (exports / side / f"{user}.tsv").write_text(
+                    "mailbox\tuid\tguid\tsize.virtual\tflags\thdr.message-id\n"
+                    "INBOX\t1\tg1\t10\t\\Seen\t<1@synth.invalid>\n")
+        from message_verify import compare_dirs as compare_messages
+        m_summary, m_details = compare_messages(exports / "s", exports / "t")
+        messages = self.dir / "messages.json"
+        write_private({"summary": m_summary, "details": m_details}, messages)
+        return run, gates.evaluate(run, self.decisions, verify, message_details=messages)
 
     def test_only_lab_evidence_remains(self):
         run, result = self.rehearse()
@@ -81,7 +93,8 @@ class RehearsalTests(unittest.TestCase):
         self.assertEqual(g["G3_provisioning_plan_clean"]["readiness_problems"],
                          {"actions_needs_verification": 2})
         for name in ("G1_inventory_complete", "G4_sync_plan_ready",
-                     "G5_owner_decisions_recorded", "G6_post_sync_metadata_consistent"):
+                     "G5_owner_decisions_recorded", "G6_post_sync_metadata_consistent",
+                     "G7_message_level_consistent"):
             self.assertEqual(g[name]["status"], "pass", (name, g[name]))
         self.assertEqual(g["G2_no_compatibility_blockers"]["blockers"], [])
         self.assertEqual(g["G2_no_compatibility_blockers"]["unknown"], ["password_hash_import"])

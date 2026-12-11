@@ -33,16 +33,35 @@ from target_inventory import target_facts
 SYNC_SCHEMA = 1
 NEAR_QUOTA = 0.9
 SIEVE_TEMPLATE = "doveadm sieve put -u {ACCOUNT} -a {SCRIPT_NAME} < {SCRIPT_FILE}"
-TEMPLATES = {
-    "dsync_backup": "doveadm backup -R -u {ACCOUNT} maildir:{STAGING_ROOT}/{DOMAIN}/{LOCAL_PART}",
-    "dsync_sync_one_way": "doveadm sync -1 -R -u {ACCOUNT} maildir:{STAGING_ROOT}/{DOMAIN}/{LOCAL_PART}",
+SSH_OPTS = ("-i {KEY_FILE} -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes "
+            "-o UserKnownHostsFile={KNOWN_HOSTS}")
+TRANSPORTS = {
+    # Native dsync over SSH (preferred). Run inside the target Dovecot, e.g. for mailcow:
+    # docker compose exec -T dovecot-mailcow <command>. The source side runs
+    # contrib/dsync_forced_command.py as the key's forced command.
+    "ssh-dsync": {
+        "dsync_backup": "doveadm backup -R -u {ACCOUNT} ssh " + SSH_OPTS +
+                        " {SOURCE_SSH_USER}@{SOURCE_HOST} doveadm dsync-server -u {ACCOUNT}",
+        "dsync_sync_one_way": "doveadm sync -1 -R -u {ACCOUNT} ssh " + SSH_OPTS +
+                              " {SOURCE_SSH_USER}@{SOURCE_HOST} doveadm dsync-server -u {ACCOUNT}",
+    },
+    # Fallback: consistent read-only copy of source Maildirs staged where the target Dovecot can read.
+    "staged-maildir": {
+        "dsync_backup": "doveadm backup -R -u {ACCOUNT} maildir:{STAGING_ROOT}/{DOMAIN}/{LOCAL_PART}",
+        "dsync_sync_one_way": "doveadm sync -1 -R -u {ACCOUNT} maildir:{STAGING_ROOT}/{DOMAIN}/{LOCAL_PART}",
+    },
 }
+TEMPLATES = TRANSPORTS["staged-maildir"]  # backward-compatible name
+DEFAULT_TRANSPORT = "ssh-dsync"
 READY = {"proposed", "exists_skip", "needs_verification"}
 
 
-def _phase(name, method, **extra):
-    return {"phase": name, "method": method, "command_template": TEMPLATES[method],
-            "template_status": "unverified", **extra}
+def _phase(name, method, transport=DEFAULT_TRANSPORT, **extra):
+    return {"phase": name, "method": method, "transport": transport,
+            "command_template": TRANSPORTS[transport][method],
+            "template_status": "unverified",
+            "lab_evidence": "dsync-server command transport and sync/backup semantics: tests/test_lab_dovecot.py",
+            **extra}
 
 
 def sieve_item(info, warnings):
@@ -63,7 +82,7 @@ def sieve_item(info, warnings):
                       "activate only the script that was active on the source"]}
 
 
-def plan_account(user, action, tgt_mailbox, storage, sieve=None):
+def plan_account(user, action, tgt_mailbox, storage, sieve=None, transport=DEFAULT_TRANSPORT):
     reasons, warnings = [], []
     stats = storage.get(user)
     if action is None or action["status"] not in READY:
@@ -91,20 +110,27 @@ def plan_account(user, action, tgt_mailbox, storage, sieve=None):
         warnings.append("in_flight_deliveries_in_snapshot")
     if stats and not stats["has_uidlist"]:
         warnings.append("no_dovecot_uidlist_uids_may_change")
-    if target_messages == 0:
-        initial = _phase("initial", "dsync_backup", guard=[
-            "verify target mailbox has zero messages immediately before running; abort otherwise",
+    if target_state == "planned":
+        # Lab (Dovecot 2.3.21, tests/test_lab_dovecot.py): backup -R succeeds only when the destination
+        # mail storage has never been created; any existing INBOX makes it fail, and after independent
+        # destination writes it fails and can leave partial state.
+        initial = _phase("initial", "dsync_backup", transport, guard=[
+            "destination mail storage must not exist yet (no login, delivery or INBOX autocreate); "
+            "otherwise use one-way sync",
+            "isolated target with exclusive control: no deliveries or logins until the initial copy completes",
             "source snapshot is consistent (no tmp/ deliveries)"])
     else:
-        initial = _phase("initial", "dsync_sync_one_way", guard=[
-            "target already has or may have mail: never use dsync backup here"])
+        initial = _phase("initial", "dsync_sync_one_way", transport, guard=[
+            "target mailbox already exists: never use dsync backup (lab: fails on an existing INBOX)"])
         if target_messages is None:
             warnings.append("target_message_count_unknown")
+        elif target_messages == 0:
+            warnings.append("existing_empty_target_uses_one_way_sync")
     phases = [
         initial,
-        _phase("incremental", "dsync_sync_one_way", repeatable=True,
+        _phase("incremental", "dsync_sync_one_way", transport, repeatable=True,
                guard=["re-snapshot source; compare counts after each run"]),
-        _phase("final", "dsync_sync_one_way", guard=[
+        _phase("final", "dsync_sync_one_way", transport, guard=[
             "after MX cutover and once source delivery has stopped",
             "verify message counts, flags, folders and subscriptions on test logins"]),
     ]
@@ -119,14 +145,17 @@ def plan_account(user, action, tgt_mailbox, storage, sieve=None):
             "phases": phases}
 
 
-def build_sync_plan(db, api_dir, mailboxes_root, domains=None, accounts=None, now=None, sieve_root=None):
+def build_sync_plan(db, api_dir, mailboxes_root, domains=None, accounts=None, now=None, sieve_root=None,
+                    transport=DEFAULT_TRANSPORT):
+    if transport not in TRANSPORTS:
+        raise ValueError("unknown transport")
     src, tgt = source_facts(db), target_facts(api_dir)
     storage = storage_facts(mailboxes_root)
     sieve = sieve_account_facts(sieve_root) if sieve_root is not None else None
     planner = Planner(src, tgt, domains, accounts)
     actions = planner.build()
     by_obj = {a["object"]: a for a in actions if a["op"] == "create_mailbox"}
-    items = [plan_account(u, by_obj.get(u), (tgt["mailboxes"] or {}).get(u), storage, sieve)
+    items = [plan_account(u, by_obj.get(u), (tgt["mailboxes"] or {}).get(u), storage, sieve, transport)
              for u in sorted(src["users"]) if planner.selected(u)]
     archived = sorted(a for a in storage if a not in src["users"] and planner.selected(a))
     blockers = [c["check"] for c in compare(src, tgt) if c["status"] == "blocker"]
@@ -143,10 +172,12 @@ def build_sync_plan(db, api_dir, mailboxes_root, domains=None, accounts=None, no
         "accounts": items,
         "archived_maildirs_not_planned": archived,
         "status_counts": dict(sorted(counts.items())),
+        "transport": transport,
         "notes": [
             "Dry run only: nothing here runs dsync, imapsync or any network operation.",
-            "Templates assume a consistent read-only copy of source Maildirs staged where the target "
-            "Dovecot can read them (STAGING_ROOT); see docs/SYNC-PLAN.md for transport options.",
+            "Transport ssh-dsync runs inside the target Dovecot against a source-side forced command "
+            "(contrib/dsync_forced_command.py); staged-maildir reads a consistent read-only copy at "
+            "STAGING_ROOT. See docs/SYNC-PLAN.md.",
             "Quote every substituted value; verify templates against the installed Dovecot version.",
         ],
     }
@@ -179,13 +210,15 @@ def main(argv=None):
     parser.add_argument("--domain", action="append")
     parser.add_argument("--account", action="append")
     parser.add_argument("--sieve-root", type=Path, help="Optional source mail/sieve for personal script plans")
+    parser.add_argument("--transport", choices=sorted(TRANSPORTS), default=DEFAULT_TRANSPORT,
+                        help="ssh-dsync (default, native dsync over SSH) or staged-maildir (fallback)")
     args = parser.parse_args(argv)
     if not args.api_dir.is_dir():
         print("Sync plan failed: snapshot directory unavailable.", file=sys.stderr)
         return 2
     try:
         plan = build_sync_plan(args.db, args.api_dir, args.mailboxes_root, args.domain, args.account,
-                               sieve_root=args.sieve_root)
+                               sieve_root=args.sieve_root, transport=args.transport)
         write_private(plan, args.out)
     except PlanRefused as exc:
         print(f"Sync plan refused: {exc}.", file=sys.stderr)
