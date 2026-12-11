@@ -25,6 +25,10 @@ Turn a source snapshot (MIAB `users.sqlite`) and a target snapshot (saved mailco
 3. `create_mailbox` → `add/mailbox` (needs its domain).
 4. `create_alias` → `add/alias` (needs its domain and any planned destination mailboxes).
 5. `edit_mailbox_sender_acl` → follow-up edit of a permitted sender's mailbox (needs the alias and the mailbox).
+   **Apply as read, union, write.** mailcow's `edit/mailbox` `sender_acl` replaces the mailbox's whole explicit list (source-read @ 4721f2e), so writing only the new alias would delete existing send-as permissions. Lab P10 verifies the union (an unrelated entry is kept; applying twice adds the alias once). mailcow also silently drops entries that are not an existing alias, mailbox or mailcow domain.
+   **Known gap:** target captures contain no sender ACLs, and a re-plan emits no sender-ACL action for an alias that already exists. So sender-ACL drift on existing aliases is not detected (run 48868849235).
+
+**Alias mapping, lab-verified (P10, run 48870724968, 110/110):** MIAB `permitted_senders` empty → `sender_allowed=1` (the destinations may send as the alias). Set → `sender_allowed=0` plus a sender ACL for each listed mailbox; the alias's own destination is then refused as sender, matching MIAB. Multi-destination aliases, catch-alls and domain aliases (`@a` → `@b` becomes an alias domain, delivering `x@a` to `x@b`) deliver as on MIAB. Observed but not asserted: a mailbox may send as `local@<alias domain>` on mailcow.
 
 Every action lists the ids it `requires`; dependencies always come before their dependents.
 
