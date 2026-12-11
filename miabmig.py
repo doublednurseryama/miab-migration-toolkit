@@ -57,7 +57,7 @@ def make_run_dir(run_root, now=None):
 
 
 def run_all(db, api_dir, run_root, mailboxes_root=None, sieve_root=None, domains=None,
-            accounts=None, now=None, nextcloud_db=None):
+            accounts=None, now=None, nextcloud_db=None, policy=None, inputs=None):
     """Run every applicable read-only step. Returns (run_dir, manifest)."""
     run = make_run_dir(run_root, now)
     steps, outputs = [], {}
@@ -83,7 +83,7 @@ def run_all(db, api_dir, run_root, mailboxes_root=None, sieve_root=None, domains
     report = step("compatibility_report", "compat_report.json",
                   lambda: compat.report(db, api_dir, mailboxes_root, sieve_root))
     provisioning = step("provisioning_plan", "provisioning_plan.json",
-                        lambda: plan.build_plan(db, api_dir, domains, accounts, now))
+                        lambda: plan.build_plan(db, api_dir, domains, accounts, now, policy, inputs))
     syncing = None
     if mailboxes_root is not None:
         syncing = step("sync_plan", "sync_plan.json",
@@ -155,12 +155,19 @@ def guide(input_fn=input):
     return _run_and_report(db, api, root, mail, sieve)
 
 
-def _run_and_report(db, api, root, mail=None, sieve=None, domains=None, accounts=None, nextcloud=None):
+def _run_and_report(db, api, root, mail=None, sieve=None, domains=None, accounts=None, nextcloud=None,
+                    policy_path=None, inputs_path=None):
     if not Path(db).is_file() or not Path(api).is_dir():
         print("Run failed: unavailable input.", file=sys.stderr)
         return 2
     try:
-        run, manifest = run_all(db, api, root, mail, sieve, domains, accounts, nextcloud_db=nextcloud)
+        policy, inputs = plan.load_policy(policy_path), plan.load_inputs(inputs_path)
+    except (OSError, ValueError):
+        print("Run failed: invalid policy or inputs file.", file=sys.stderr)
+        return 2
+    try:
+        run, manifest = run_all(db, api, root, mail, sieve, domains, accounts, nextcloud_db=nextcloud,
+                                policy=policy, inputs=inputs)
     except PlanRefused as exc:
         print(f"Run refused: {exc}.", file=sys.stderr)
         return 3
@@ -193,6 +200,8 @@ def main(argv=None):
     r.add_argument("--domain", action="append")
     r.add_argument("--account", action="append")
     r.add_argument("--nextcloud-db", type=Path, help="Optional Nextcloud owncloud.db snapshot")
+    r.add_argument("--policy", type=Path, help="Private account policy JSON")
+    r.add_argument("--inputs", type=Path, help="Private operator inputs JSON")
     sub.add_parser("guide", help="interactive guided run")
     sub.add_parser("version", help="print toolkit version")
     args = parser.parse_args(argv)
@@ -209,7 +218,8 @@ def main(argv=None):
         print("Run failed: snapshot directory unavailable.", file=sys.stderr)
         return 2
     return _run_and_report(args.db, args.api_dir, args.run_root, args.mailboxes_root,
-                           args.sieve_root, args.domain, args.account, args.nextcloud_db)
+                           args.sieve_root, args.domain, args.account, args.nextcloud_db,
+                           args.policy, args.inputs)
 
 
 if __name__ == "__main__":

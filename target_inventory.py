@@ -23,6 +23,7 @@ ENDPOINTS = {
 VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,39}$")
 ACTIVE_LABELS = {0: "inactive", 1: "active", 2: "login_disabled"}
 MAX_BYTES = 64 * 1024 * 1024
+OPTIONAL_FIELDS = {"aliases.sender_allowed"}  # absent in some API versions; compared when present
 
 
 def _int(value):
@@ -87,6 +88,7 @@ def target_facts(directory):
         "aliases": ("address", lambda r: {
             "is_catch_all": _int(r.get("is_catch_all")),
             "goto": frozenset(g.strip().lower() for g in str(r.get("goto") or "").split(",") if g.strip()),
+            "sender_allowed": _int(r.get("sender_allowed")),
             "active": _int(r.get("active"))}),
         "alias_domains": ("alias_domain", lambda r: {
             "target_domain": _str(r.get("target_domain")), "active": _int(r.get("active"))}),
@@ -107,7 +109,7 @@ def target_facts(directory):
                 continue
             row = extract(record)
             for field, value in row.items():
-                if value is None:
+                if value is None and f"{name}.{field}" not in OPTIONAL_FIELDS:
                     missing[f"{name}.{field}"] += 1
             if ident in table:
                 malformed[f"{name}.duplicate"] += 1

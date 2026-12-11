@@ -24,7 +24,10 @@ import sqlite3
 import sys
 
 from compat import compare
+import compat
+from compat import MAILCOW_DOC_VERIFY
 from inventory import UnsupportedSchema, _domain, source_facts
+from policy import PolicyError, credential_plan, load_policy
 from target_inventory import ENDPOINTS, target_facts
 
 PLAN_SCHEMA = 1
@@ -32,8 +35,40 @@ MIB = 1024 ** 2
 STAGED_ACTIVE = 2  # proposal: login disabled until credentials are resolved
 
 
+SEVERITY = ("proposed", "exists_skip", "needs_verification", "needs_decision", "conflict", "blocked")
+DOMAIN_INPUT_KEYS = ("maxquota_mib", "defquota_mib", "quota_mib", "mailboxes", "aliases")
+
+
 class PlanRefused(Exception):
     pass
+
+
+class InputError(ValueError):
+    pass
+
+
+def load_inputs(path=None):
+    """Private operator inputs: {"domains": {name: {maxquota_mib, defquota_mib, quota_mib, mailboxes, aliases}}}."""
+    if path is None:
+        return {"domains": {}}
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    domains = data.get("domains") if isinstance(data, dict) else None
+    if not isinstance(domains, dict):
+        raise InputError("inputs need a domains object")
+    clean = {}
+    for name, limits in domains.items():
+        if not isinstance(limits, dict) or not all(
+                isinstance(limits.get(k), int) and not isinstance(limits.get(k), bool) and limits[k] > 0
+                for k in DOMAIN_INPUT_KEYS):
+            raise InputError("each domain needs positive integer limits")
+        if not limits["defquota_mib"] <= limits["maxquota_mib"] <= limits["quota_mib"]:
+            raise InputError("need defquota_mib <= maxquota_mib <= quota_mib")
+        clean[name.lower()] = {k: limits[k] for k in DOMAIN_INPUT_KEYS}
+    return {"domains": clean}
+
+
+def _worse(a, b):
+    return a if SEVERITY.index(a[0]) >= SEVERITY.index(b[0]) else b
 
 
 def _fingerprint(path):
@@ -75,8 +110,10 @@ def _quota_mib(cls, size):
 
 
 class Planner:
-    def __init__(self, src, tgt, domains=None, accounts=None):
+    def __init__(self, src, tgt, domains=None, accounts=None, policy=None, inputs=None):
         self.src, self.tgt = src, tgt
+        self.policy = policy or load_policy()
+        self.inputs = inputs or {"domains": {}}
         self.actions, self.index = [], {}
         self.domains_filter = {d.lower() for d in domains or []}
         self.accounts_filter = {a.lower() for a in accounts or []}
@@ -130,12 +167,18 @@ class Planner:
             elif dom in t_alias_domains:
                 domain_ids[dom] = self.add("create_domain", dom, status="conflict",
                                            reason="exists_on_target_as_alias_domain")
+            elif dom in self.inputs["domains"]:
+                lim = self.inputs["domains"][dom]
+                domain_ids[dom] = self.add("create_domain", dom, {
+                    "domain": dom, "active": 1, "maxquota": lim["maxquota_mib"],
+                    "defquota": lim["defquota_mib"], "quota": lim["quota_mib"],
+                    "mailboxes": lim["mailboxes"], "aliases": lim["aliases"]})
             else:
                 domain_ids[dom] = self.add("create_domain", dom, {
                     "domain": dom, "active": 1,
                     "maxquota": "OPERATOR_INPUT_MIB", "defquota": "OPERATOR_INPUT_MIB",
                     "quota": "OPERATOR_INPUT_MIB", "mailboxes": "OPERATOR_INPUT",
-                    "aliases": "OPERATOR_INPUT"}, reason="needs_operator_limits")
+                    "aliases": "OPERATOR_INPUT"}, status="needs_decision", reason="needs_operator_limits")
 
         for alias_dom, target_dom in sorted(domain_aliases.items()):
             existing = t_alias_domains.get(alias_dom)
@@ -163,8 +206,14 @@ class Planner:
             local, dom = user.rsplit("@", 1)
             req = [domain_ids.get(dom)]
             if user in t_mailboxes:
-                mailbox_ids[user] = self.add("create_mailbox", user, status="exists_skip",
-                                             reason="already_on_target_decide_sync_strategy")
+                mib, _ = _quota_mib(cls, size)
+                tq = t_mailboxes[user].get("quota")
+                if mib is not None and tq is not None and tq != mib * MIB:
+                    mailbox_ids[user] = self.add("create_mailbox", user, status="needs_decision",
+                                                 reason="existing_mailbox_quota_differs")
+                else:
+                    mailbox_ids[user] = self.add("create_mailbox", user, status="exists_skip",
+                                                 reason="already_on_target_decide_sync_strategy")
                 continue
             if user in t_aliases:
                 mailbox_ids[user] = self.add("create_mailbox", user, status="conflict",
@@ -172,16 +221,21 @@ class Planner:
                 continue
             mib, issue = _quota_mib(cls, size)
             limit = (t_domains.get(dom) or {}).get("max_quota_for_mbox")
-            status, reason = "proposed", "credential_strategy_pending"
+            if limit is None and dom in self.inputs["domains"]:
+                limit = self.inputs["domains"][dom]["maxquota_mib"] * MIB
+            quota_state = ("proposed", None)
             if mib is None:
-                status, reason = "needs_decision", issue
+                quota_state = ("needs_decision", issue)
             elif limit and (mib == 0 or mib * MIB > limit):
-                status, reason = "needs_decision", "quota_exceeds_target_domain_limit"
+                quota_state = ("needs_decision", "quota_exceeds_target_domain_limit")
             elif issue:
-                status, reason = "needs_decision", issue
+                quota_state = ("needs_decision", issue)
+            cred, cstatus, creason = credential_plan(
+                self.policy, user, self.src.get("schemes", {}).get(user, "unknown"),
+                compat.VERIFIED_IMPORT_SCHEMES, MAILCOW_DOC_VERIFY)
+            status, reason = _worse(quota_state, (cstatus, creason))
             params = {"local_part": local, "domain": dom, "quota": mib, "active": STAGED_ACTIVE,
-                      "password": "GENERATE_UNUSABLE_AT_APPLY_NEVER_STORED",
-                      "force_pw_update": 0, "credential": "pending_hash_import_unverified"}
+                      "password": "SOURCE_HASH_AT_APPLY_NEVER_IN_PLAN", **cred}
             if mib == 0:
                 params["requires_acl"] = "unlimited_quota"
             mailbox_ids[user] = self.add("create_mailbox", user, params, req, status, reason)
@@ -200,9 +254,16 @@ class Planner:
             reqs = [domain_ids.get(dom)] + [mailbox_ids.get(d) for d in dests]
             existing = t_aliases.get(source)
             if existing is not None:
-                same = existing.get("goto") == frozenset(dests)
-                self.add("create_alias", source, status="exists_skip" if same else "conflict",
-                         reason="already_target_alias" if same else "target_alias_differs")
+                want_sender = 1 if senders is None else 0
+                if existing.get("goto") != frozenset(dests):
+                    self.add("create_alias", source, status="conflict", reason="target_alias_differs")
+                elif existing.get("sender_allowed") is None:
+                    self.add("create_alias", source, status="needs_verification",
+                             reason="target_alias_sender_setting_unknown")
+                elif existing.get("sender_allowed") != want_sender:
+                    self.add("create_alias", source, status="conflict", reason="target_alias_sender_differs")
+                else:
+                    self.add("create_alias", source, status="exists_skip", reason="already_target_alias")
                 continue
             if source in users or source in t_mailboxes:
                 self.add("create_alias", source, status="needs_decision",
@@ -234,9 +295,60 @@ class Planner:
         return self.actions
 
 
-def build_plan(db, api_dir, domains=None, accounts=None, now=None):
+def validate_plan(plan):
+    """Structural and status readiness of a plan. Returns {"ready", "problems"} (counts only)."""
+    problems = {}
+    bump = lambda k, n=1: problems.__setitem__(k, problems.get(k, 0) + n)
+    actions = plan.get("actions", [])
+    ids = [a.get("id") for a in actions]
+    if len(set(ids)) != len(ids):
+        bump("duplicate_action_ids")
+    known = set(ids)
+    edges = {}
+    for a in actions:
+        reqs = a.get("requires", [])
+        edges[a.get("id")] = reqs
+        for r in reqs:
+            if r not in known:
+                bump("dangling_dependency")
+            elif r >= a.get("id", 0):
+                bump("dependency_not_before_dependent")
+        if a.get("status") not in SEVERITY:
+            bump("unknown_status")
+        elif a["status"] not in ("proposed", "exists_skip"):
+            bump(f"actions_{a['status']}")
+        if any(isinstance(v, str) and v.startswith("OPERATOR_INPUT") for v in a.get("params", {}).values()):
+            bump("unresolved_operator_input")
+    # Cycle detection (Kahn), independent of id ordering.
+    indegree = {i: 0 for i in known}
+    for i, reqs in edges.items():
+        indegree[i] = sum(1 for r in reqs if r in known)
+    dependents = {}
+    for i, reqs in edges.items():
+        for r in reqs:
+            dependents.setdefault(r, []).append(i)
+    queue = [i for i, d in indegree.items() if d == 0]
+    seen = 0
+    while queue:
+        i = queue.pop()
+        seen += 1
+        for j in dependents.get(i, []):
+            indegree[j] -= 1
+            if indegree[j] == 0:
+                queue.append(j)
+    if seen != len(known):
+        bump("dependency_cycle")
+    if plan.get("plan_blockers"):
+        bump("plan_blockers", len(plan["plan_blockers"]))
+    snaps = plan.get("snapshots", {})
+    if not snaps.get("source_db") or any(v is None for k, v in snaps.items() if k.startswith("target_")):
+        bump("incomplete_snapshot_fingerprints")
+    return {"ready": not problems, "problems": dict(sorted(problems.items()))}
+
+
+def build_plan(db, api_dir, domains=None, accounts=None, now=None, policy=None, inputs=None):
     src, tgt = source_facts(db), target_facts(api_dir)
-    actions = Planner(src, tgt, domains, accounts).build()
+    actions = Planner(src, tgt, domains, accounts, policy, inputs).build()
     checks = compare(src, tgt)
     blockers = [c["check"] for c in checks if c["status"] == "blocker"]
     unknown_target = [n for n, s in tgt["endpoint_status"].items() if s != "ok"]
@@ -259,16 +371,20 @@ def build_plan(db, api_dir, domains=None, accounts=None, now=None):
             "Dry run only: no apply step exists. Review every action.",
             "Passwords: mailcow API takes plaintext only; hash import is a separate unverified step.",
             "Staged mailboxes use active=2 (login disabled, mail accepted) as a proposal.",
+            "force_pw_update is documented as enforced at mailcow UI login; protocol gating "
+            "until the change is confirmed must be lab-verified.",
             "Re-plan if any snapshot fingerprint changes.",
         ],
     }
+    plan["readiness"] = validate_plan(plan)
     return plan
 
 
 def summary(plan):
     return {"plan_schema": plan["plan_schema"], "kind": plan["kind"], "executable": False,
             "selection_sizes": {k: len(v) for k, v in plan["selection"].items()},
-            "plan_blockers": plan["plan_blockers"], "action_counts": plan["action_counts"]}
+            "plan_blockers": plan["plan_blockers"], "action_counts": plan["action_counts"],
+            "readiness": plan["readiness"]}
 
 
 def _inside_git_worktree(path):
@@ -296,16 +412,22 @@ def main(argv=None):
                         help="New private file for the full plan (0600; not in a Git worktree)")
     parser.add_argument("--domain", action="append", help="Limit to a domain (repeatable)")
     parser.add_argument("--account", action="append", help="Limit to an account (repeatable)")
+    parser.add_argument("--policy", type=Path, help="Private account policy JSON (see policy.py)")
+    parser.add_argument("--inputs", type=Path, help="Private operator inputs JSON (domain limits)")
     args = parser.parse_args(argv)
     if not args.api_dir.is_dir():
         print("Plan failed: snapshot directory unavailable.", file=sys.stderr)
         return 2
     try:
-        plan = build_plan(args.db, args.api_dir, args.domain, args.account)
+        plan = build_plan(args.db, args.api_dir, args.domain, args.account,
+                          policy=load_policy(args.policy), inputs=load_inputs(args.inputs))
         write_private(plan, args.out)
     except PlanRefused as exc:
         print(f"Plan refused: {exc}.", file=sys.stderr)
         return 3
+    except (PolicyError, InputError, ValueError):
+        print("Plan failed: invalid policy or inputs file.", file=sys.stderr)
+        return 2
     except FileExistsError:
         print("Plan refused: output file already exists.", file=sys.stderr)
         return 3

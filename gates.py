@@ -68,9 +68,13 @@ def evaluate(run_dir, decisions=None, verify_details=None):
             if n:
                 bad[op] = n
         needs_verification = sum(s.get("needs_verification", 0) for s in plan.get("action_counts", {}).values())
-        gates.append(_gate("G3_provisioning_plan_clean", not bad and not plan.get("plan_blockers"),
+        readiness = plan.get("readiness")
+        if readiness is None:  # plans from before readiness validation existed
+            readiness = {"ready": False, "problems": {"plan_without_readiness_validation": 1}}
+        gates.append(_gate("G3_provisioning_plan_clean",
+                           readiness["ready"] and not bad and not plan.get("plan_blockers"),
                            unresolved_actions_by_op=bad, plan_blockers=plan.get("plan_blockers", []),
-                           needs_lab_verification=needs_verification))
+                           needs_lab_verification=needs_verification, readiness_problems=readiness["problems"]))
 
     sync = data.get("sync_plan.json")
     if sync is None:

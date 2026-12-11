@@ -30,7 +30,7 @@ class PlanTests(unittest.TestCase):
         a = self.by_object(plan)
         self.assertFalse(plan["executable"])
         self.assertEqual(a["create_domain", "one.invalid"]["status"], "exists_skip")
-        self.assertEqual(a["create_domain", "two.invalid"]["status"], "proposed")
+        self.assertEqual(a["create_domain", "two.invalid"]["status"], "needs_decision")
         self.assertEqual(a["create_domain", "two.invalid"]["params"]["maxquota"], "OPERATOR_INPUT_MIB")
         self.assertNotIn(("create_domain", "split.invalid"), a)
         self.assertNotIn(("create_domain", "alias.invalid"), a)
@@ -39,8 +39,12 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(a["create_mailbox", "alpha@one.invalid"]["status"], "exists_skip")
         bravo = a["create_mailbox", "bravo@one.invalid"]
         self.assertEqual((bravo["status"], bravo["params"]["quota"], bravo["params"]["active"]),
-                         ("proposed", 500, 2))
-        self.assertEqual(bravo["params"]["password"], "GENERATE_UNUSABLE_AT_APPLY_NEVER_STORED")
+                         ("needs_verification", 500, 2))
+        self.assertEqual(bravo["reason"], "hash_scheme_not_lab_verified")
+        self.assertEqual((bravo["params"]["credential"], bravo["params"]["force_pw_update"],
+                          bravo["params"]["imap_access"], bravo["params"]["smtp_access"]),
+                         ("preserve_source_hash", 1, 0, 0))
+        self.assertEqual(bravo["params"]["password"], "SOURCE_HASH_AT_APPLY_NEVER_IN_PLAN")
         self.assertEqual(a["create_mailbox", "charlie@one.invalid"]["reason"],
                          "quota_exceeds_target_domain_limit")
         self.assertEqual(a["create_mailbox", "delta@two.invalid"]["reason"], "bare_bytes_rounded_up")
@@ -72,7 +76,7 @@ class PlanTests(unittest.TestCase):
         a = self.by_object(build_plan(self.db, api, domains=["one.invalid"]))
         alpha = a["create_mailbox", "alpha@one.invalid"]
         self.assertEqual((alpha["status"], alpha["params"]["quota"], alpha["params"]["requires_acl"]),
-                         ("proposed", 0, "unlimited_quota"))
+                         ("needs_verification", 0, "unlimited_quota"))
         self.assertEqual(a["create_mailbox", "charlie@one.invalid"]["params"]["quota"], 2048)
         alias_dom = a["create_alias_domain", "alias.invalid"]
         self.assertEqual(alias_dom["status"], "proposed")
@@ -143,6 +147,65 @@ class PlanTests(unittest.TestCase):
         bad = self.run_cli("--db", str(self.db) + "private", "--api-dir", self.api, "--out", self.dir / "n.json")
         self.assertEqual((bad.returncode, bad.stdout), (2, ""))
         self.assertNotIn(self.tmp.name, bad.stderr)
+
+    def test_policy_inputs_and_readiness(self):
+        import json as _j
+        from unittest import mock
+        import compat, plan as plan_mod
+        from plan import load_inputs, validate_plan
+        from policy import load_policy
+        pol = self.dir / "policy.json"
+        pol.write_text(_j.dumps({"accounts": {"BRAVO@one.invalid": "service",
+                                              "delta@two.invalid": {"class": "shared", "rotation_plan_ref": "x"}},
+                                 "patterns": [{"match": "echo@*", "class": "service"}]}))
+        inp = self.dir / "inputs.json"
+        inp.write_text(_j.dumps({"domains": {"two.invalid": {"maxquota_mib": 1024, "defquota_mib": 512,
+                                                             "quota_mib": 4096, "mailboxes": 10, "aliases": 20}}}))
+        with mock.patch.object(compat, "VERIFIED_IMPORT_SCHEMES", frozenset({"SHA512-CRYPT"})):
+            p = build_plan(self.db, self.api, policy=load_policy(pol), inputs=load_inputs(inp))
+        a = self.by_object(p)
+        self.assertEqual(a["create_domain", "two.invalid"]["status"], "proposed")
+        self.assertEqual(a["create_domain", "two.invalid"]["params"]["maxquota"], 1024)
+        bravo = a["create_mailbox", "bravo@one.invalid"]
+        self.assertEqual((bravo["status"], bravo["reason"], bravo["params"]["account_class"],
+                          bravo["params"]["force_pw_update"]),
+                         ("needs_decision", "service_account_requires_coordinated_rotation", "service", 0))
+        self.assertNotIn("imap_access", bravo["params"])
+        delta = a["create_mailbox", "delta@two.invalid"]
+        self.assertEqual(delta["params"]["account_class"], "shared")
+        self.assertEqual(a["create_mailbox", "echo@two.invalid"]["params"]["account_class"], "service")
+        self.assertEqual(p["readiness"]["ready"], False)
+        self.assertIn("plan_blockers", p["readiness"]["problems"])
+        self.assertNotIn("unresolved_operator_input", p["readiness"]["problems"])
+        broken = {"actions": [{"id": 1, "status": "proposed", "requires": [2], "params": {}},
+                              {"id": 2, "status": "proposed", "requires": [1], "params": {}},
+                              {"id": 3, "status": "proposed", "requires": [9], "params": {"q": "OPERATOR_INPUT"}}],
+                  "snapshots": {"source_db": "x", "target_domains": None}}
+        probs = validate_plan(broken)["problems"]
+        for key in ("dependency_cycle", "dangling_dependency", "dependency_not_before_dependent",
+                    "unresolved_operator_input", "incomplete_snapshot_fingerprints"):
+            self.assertIn(key, probs)
+        for bad in ({"domains": {"x.invalid": {"maxquota_mib": 10}}},
+                    {"domains": {"x.invalid": {"maxquota_mib": 10, "defquota_mib": 20, "quota_mib": 30,
+                                               "mailboxes": 1, "aliases": 1}}}, [1]):
+            inp.write_text(_j.dumps(bad))
+            with self.assertRaises(ValueError):
+                load_inputs(inp)
+        pol.write_text(_j.dumps({"accounts": {"a@b.invalid": "superuser"}}))
+        with self.assertRaises(ValueError):
+            load_policy(pol)
+
+    def test_existing_target_equivalence(self):
+        api = synthetic.make_target(self.dir / "eq", {
+            "mailbox_all.json": [{"username": "alpha@one.invalid", "quota": 5, "active": 1, "messages": 0}],
+            "alias_all.json": [
+                {"address": "sales@one.invalid", "goto": "alpha@one.invalid,bravo@one.invalid",
+                 "sender_allowed": 0, "active": 1},
+                {"address": "team@two.invalid", "goto": "delta@two.invalid", "active": 1}]})
+        a = self.by_object(build_plan(self.db, api))
+        self.assertEqual(a["create_mailbox", "alpha@one.invalid"]["reason"], "existing_mailbox_quota_differs")
+        self.assertEqual(a["create_alias", "sales@one.invalid"]["reason"], "target_alias_sender_differs")
+        self.assertEqual(a["create_alias", "team@two.invalid"]["status"], "needs_verification")
 
 
 if __name__ == "__main__":

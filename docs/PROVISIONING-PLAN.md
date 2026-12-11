@@ -54,3 +54,21 @@ Plan-level blockers come from the compatibility checks (for example, destination
 2. Define idempotent apply semantics: re-read the target, compare fingerprints, apply only `proposed` actions, and stop on the first unexpected response.
 3. Design and test rollback for every operation type.
 4. Get the owner's explicit approval for write operations.
+
+## Readiness, operator inputs and account policy (assessment follow-up)
+
+- **Readiness.** Every plan carries `readiness` from `validate_plan()`: unique ids, no dangling or forward dependencies, no dependency cycles (Kahn's algorithm), no unresolved `OPERATOR_INPUT` placeholders, complete snapshot fingerprints, no plan blockers, and every action either `proposed` or `exists_skip`. Gate G3 requires `readiness.ready`.
+- **Operator inputs** (`--inputs`, private JSON): positive integer `maxquota_mib`, `defquota_mib`, `quota_mib`, `mailboxes` and `aliases` per new domain, with `defquota_mib <= maxquota_mib <= quota_mib`. A new domain without inputs is `needs_decision`; mailbox quotas are checked against the supplied `maxquota_mib`.
+- **Equivalence with existing target objects.** An existing mailbox with a different quota is `needs_decision`. An existing alias with a different destination set or `sender_allowed` value is a `conflict`; when the snapshot lacks `sender_allowed`, it is `needs_verification`.
+- **Account policy** (`--policy`, private JSON; `policy.py`). Classes `human` (default), `service` and `shared`, selected per account or by pattern:
+
+```json
+{"accounts": {"<address>": "service", "<address>": {"class": "shared", "rotation_plan_ref": "<private ref>"}},
+ "patterns": [{"match": "noreply@*", "class": "service"}],
+ "classes": {"human": {"force_pw_update": true, "gate_protocols_until_changed": true}}}
+```
+
+  - Human accounts get `force_pw_update=1`. Because mailcow documents enforcement only at the next mailcow UI login, IMAP, POP3, SMTP and ManageSieve access start disabled (`protocol_gate`) until the change is confirmed. This gating needs a lab test.
+  - Credential choice: keep the source hash when its scheme is lab-verified (`proposed`); when the scheme is only documented as verifiable, keep it but mark `needs_verification`; otherwise use a unique temporary credential generated at apply time and delivered out of band.
+  - Service and shared accounts get no interactive change and need a coordinated rotation plan reference; without one they are `needs_decision`.
+  - Scheme labels are classified inside SQLite per account. Hash values never enter Python or a plan.

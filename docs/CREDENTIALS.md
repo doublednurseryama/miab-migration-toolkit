@@ -29,6 +29,10 @@ Options can be mixed: unrecognized or unsupported schemes always fall back to op
 6. Test rollback: restore the previous hash and confirm that the old password fails and the new one works as expected.
 7. Record versions, results and residual risks. Only then add a scheme to `VERIFIED_IMPORT_SCHEMES` in `compat.py`, citing the lab record.
 
+## Forced change on first login (owner requirement)
+
+The planner sets `force_pw_update` per account class (policy.py). The mailcow documentation describes enforcement at the next mailcow UI login, which blocks normal UI and API use, SOGo and app-password creation until the password is changed. Nothing says IMAP, SMTP or other protocols enforce it, so human accounts start with direct protocol access disabled until the change is confirmed. The lab test must cover: login with the preserved password, the forced change, rejection of the old password, acceptance of the new one, SOGo cache refresh, client reconfiguration, and any effect on identity integrations.
+
 ## Out of scope
 
 App passwords and MFA secrets are never carried over; plan re-enrolment. Never crack hashes or collect plaintext passwords.

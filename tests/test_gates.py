@@ -33,7 +33,7 @@ CLEAN = {
     "target_inventory.json": {"endpoint_status": {"version": "ok", "domains": "ok"}},
     "compat_report.json": {"checks": [{"check": "x", "status": "ok"}, {"check": "y", "status": "info"}]},
     "provisioning_plan.json": {"action_counts": {"create_mailbox": {"proposed": 2, "needs_verification": 0}},
-                               "plan_blockers": []},
+                               "plan_blockers": [], "readiness": {"ready": True, "problems": {}}},
     "sync_plan.json": {"status_counts": {"ready_for_review": 2}},
 }
 DECISIONS = {k: {"choice": "synthetic choice", "approved_by": "owner", "date": "2026-12-10"}

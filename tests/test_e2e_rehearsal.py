@@ -78,7 +78,9 @@ class RehearsalTests(unittest.TestCase):
     def test_only_lab_evidence_remains(self):
         run, result = self.rehearse()
         g = {x["gate"]: x for x in result["gates"]}
-        for name in ("G1_inventory_complete", "G3_provisioning_plan_clean", "G4_sync_plan_ready",
+        self.assertEqual(g["G3_provisioning_plan_clean"]["readiness_problems"],
+                         {"actions_needs_verification": 2})
+        for name in ("G1_inventory_complete", "G4_sync_plan_ready",
                      "G5_owner_decisions_recorded", "G6_post_sync_metadata_consistent"):
             self.assertEqual(g[name]["status"], "pass", (name, g[name]))
         self.assertEqual(g["G2_no_compatibility_blockers"]["blockers"], [])
@@ -87,6 +89,7 @@ class RehearsalTests(unittest.TestCase):
         plan = json.loads((run / "provisioning_plan.json").read_text())
         ops = {(a["op"], a["object"]): a for a in plan["actions"]}
         self.assertEqual(ops["create_mailbox", "alpha@one.invalid"]["params"]["quota"], 1024)
+        self.assertEqual(ops["create_mailbox", "alpha@one.invalid"]["reason"], "hash_scheme_not_lab_verified")
         self.assertEqual(ops["create_alias", "@one.invalid"]["status"], "proposed")
         sync = json.loads((run / "sync_plan.json").read_text())
         self.assertEqual({i["phases"][0]["method"] for i in sync["accounts"]}, {"dsync_backup"})

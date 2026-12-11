@@ -94,6 +94,14 @@ def _archived(users, mailboxes_root):
     return archived
 
 
+def _user_schemes(db):
+    """Scheme label per user, classified inside SQLite; hash values never reach Python."""
+    cases = " ".join("WHEN substr(password,1,?)=? THEN ?" for _ in SCHEMES)
+    args = [v for prefix, label in SCHEMES.items() for v in (len(prefix), prefix, label)]
+    return {(email or "").strip().lower(): scheme for email, scheme in db.execute(
+        f"SELECT email, CASE {cases} ELSE 'unknown' END FROM users", args)}
+
+
 def source_facts(path, mailboxes_root=None):
     """Identity-bearing facts for in-memory comparison only. Never print or persist.
 
@@ -101,7 +109,8 @@ def source_facts(path, mailboxes_root=None):
     """
     with _open(path) as (db, tables, cols):
         users, aliases, auto = _db_facts(db, cols)
-    return {"users": users, "aliases": aliases, "auto_aliases": auto,
+        schemes = _user_schemes(db)
+    return {"users": users, "aliases": aliases, "auto_aliases": auto, "schemes": schemes,
             "archived": _archived(users, mailboxes_root)}
 
 
@@ -177,7 +186,8 @@ def inventory_with_facts(path, mailboxes_root=None):
             "migration_ready": False,
         }
         users_f, aliases_f, auto_f = _db_facts(db, cols)
-    facts = {"users": users_f, "aliases": aliases_f, "auto_aliases": auto_f,
+        schemes_f = _user_schemes(db)
+    facts = {"users": users_f, "aliases": aliases_f, "auto_aliases": auto_f, "schemes": schemes_f,
              "archived": _archived(users_f, mailboxes_root)}
     quota_classes = Counter(cls for cls, _ in facts["users"].values())
     alias_counts, _ = classify_aliases(facts["aliases"])
