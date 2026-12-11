@@ -6,6 +6,10 @@ Development is limited to source review and isolated synthetic tests. Production
 
 ## Current verification
 
+The `feat/message-export-coverage` follow-up makes `verify-messages --account` report a mismatch when a requested source export is absent, including when other selected accounts match. The focused suite passed 8/8. The full synthetic suite on Python 3.13.5, Linux x86_64 and host temporary storage ran 155 tests with 143 passes, 12 opt-in skips and exit 0. The preceding tmpfs run exposed a receipt-test timestamp ordering flake, tracked separately.
+
+The independent alias-domain follow-up is published at `af20fa1aac9cd271a02787189abbc2c705436691`. The compatibility report and dry-run plan require an active target alias domain with the expected destination. Its local synthetic suite passed 143 tests with 12 skips. Isolated mailcow routing equivalence remains open.
+
 | Source | Local pass | Failure / error | Skipped | Exit |
 | --- | ---: | ---: | ---: | ---: |
 | `40871b0c05d2c863b127d75b487aabc218accc0b` | 125 | 0 | 12 | 0 |

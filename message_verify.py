@@ -100,10 +100,14 @@ HARD = ("missing_on_target", "size_mismatch", "flag_mismatch", "message_id_misma
 def compare_dirs(source_dir, target_dir, accounts=None):
     src_files = {p.stem.lower(): p for p in Path(source_dir).glob("*.tsv")}
     tgt_files = {p.stem.lower(): p for p in Path(target_dir).glob("*.tsv")}
+    totals, details = Counter(), []
     if accounts is not None:
         wanted = {a.lower() for a in accounts}
+        missing = wanted - src_files.keys()
+        totals["accounts_missing_export_on_source"] = len(missing)
+        details.extend({"account": account, "issues": [{"issue": "source_export_missing"}]}
+                       for account in sorted(missing))
         src_files = {a: p for a, p in src_files.items() if a in wanted}
-    totals, details = Counter(), []
     for account, path in sorted(src_files.items()):
         totals["accounts_compared"] += 1
         if account not in tgt_files:
@@ -123,13 +127,15 @@ def compare_dirs(source_dir, target_dir, accounts=None):
             totals["accounts_with_issues"] += 1
             details.append({"account": account, "issues": issues,
                             "extra_on_target": counts["extra_on_target"]})
-    keys = ("accounts_compared", "accounts_with_issues", "accounts_missing_export_on_target",
+    keys = ("accounts_compared", "accounts_with_issues", "accounts_missing_export_on_source",
+            "accounts_missing_export_on_target",
             "accounts_unparseable_export", "messages_compared", "extra_on_target") + HARD
-    if not totals["accounts_compared"]:
-        verdict = "nothing_compared"
-    elif any(totals[k] for k in HARD) or totals["accounts_missing_export_on_target"] \
-            or totals["accounts_unparseable_export"]:
+    if any(totals[k] for k in HARD + ("accounts_missing_export_on_source",
+                                     "accounts_missing_export_on_target",
+                                     "accounts_unparseable_export")):
         verdict = "mismatch"
+    elif not totals["accounts_compared"]:
+        verdict = "nothing_compared"
     else:
         verdict = "consistent_messages"
     summary = {"schema_version": 1, "scope": "message-level-comparison", "verdict": verdict,
