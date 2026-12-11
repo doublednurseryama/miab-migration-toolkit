@@ -77,14 +77,16 @@ class HashImportTests(unittest.TestCase):
         rows.update(over)
         return FakeTarget(rows)
 
-    def receipt(self):
-        files = sorted(self.receipts.glob("hash-*.json"), key=lambda f: f.stat().st_mtime_ns)
-        for f in files:  # every receipt, import and rollback: private and free of secrets
+    def read_receipts(self):
+        receipts = {}
+        for f in self.receipts.glob("hash-*.json"):
             self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
             text = f.read_text()
             for secret in (H1, H2, SALT, fp("{BLF-CRYPT}$2y$random-from-api")):
                 self.assertNotIn(secret, text)
-        return json.loads(files[-1].read_text())
+            receipts[f] = json.loads(text)
+        self.assertTrue(receipts)
+        return receipts
 
     def test_strict_hash_patterns(self):
         self.assertEqual(hi.check_hash(H1), H1)
@@ -114,7 +116,7 @@ class HashImportTests(unittest.TestCase):
         self.assertEqual(t.rows["alpha@one.invalid"]["password"], "{BLF-CRYPT}$2y$random-from-api")
         self.assertEqual(t.flushed, 0)
         self.assertFalse(out["migration_ready"])
-        self.receipt()
+        self.read_receipts()
 
     def test_execute_imports_verifies_flushes_and_is_idempotent(self):
         t = self.target()
@@ -127,7 +129,7 @@ class HashImportTests(unittest.TestCase):
         again = hi.run(t, self.plan, self.hashes, self.receipts, execute=True)
         self.assertEqual(again["result_counts"], {"already_imported": 2})
         self.assertEqual(t.flushed, 1)
-        self.receipt()
+        self.read_receipts()
 
     def test_preflight_refuses_whole_run(self):
         cases = {
@@ -195,7 +197,7 @@ class HashImportTests(unittest.TestCase):
         self.assertEqual(again["result_counts"], {"already_rolled_back": 2})
         self.assertEqual(t.flushed, 1)
         self.assertTrue(sorted(self.receipts.glob("hash-rollback-*.json")))
-        self.receipt()
+        self.read_receipts()
 
     def test_rollback_never_overwrites_a_concurrent_change(self):
         t = self.target()
@@ -216,7 +218,7 @@ class HashImportTests(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             hi.run(t, self.plan, self.hashes, self.receipts, execute=True)
         self.assertEqual(t.flushed, 1)  # the first write is never left behind a cached success
-        receipt = self.receipt()
+        receipt, = self.read_receipts().values()
         self.assertTrue(receipt["interrupted"])
         self.assertTrue(receipt["cache_flushed"])
         self.assertTrue((self.receipts / hi.MARKER).exists())
@@ -227,9 +229,12 @@ class HashImportTests(unittest.TestCase):
         self.assertFalse((self.receipts / hi.MARKER).exists())
         t.before_swap = lambda a: (_ for _ in ()).throw(hi.Interrupted())
         t.rows["alpha@one.invalid"]["password"] = "{BLF-CRYPT}$2y$reset"
+        previous_receipts = self.read_receipts()
         with self.assertRaises(hi.Interrupted):
             hi.run(t, self.plan, self.hashes, self.receipts, execute=True)
-        self.assertTrue(self.receipt()["interrupted"])
+        receipts = self.read_receipts()
+        new_receipt, = receipts.keys() - previous_receipts.keys()
+        self.assertTrue(receipts[new_receipt]["interrupted"])
 
     def test_killed_process_releases_lock_and_next_run_recovers(self):
         # A process killed with SIGKILL writes no receipt; the kernel releases its lock, and its marker

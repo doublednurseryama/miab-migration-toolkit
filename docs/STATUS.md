@@ -35,6 +35,8 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
 
 ## Evidence
 
+- The `feat/receipt-test-determinism` follow-up removes filesystem modification-time ordering from the hash import interruption test. The test identifies the newly created receipt by comparing filenames before and after the run and still checks permissions and redaction for all receipts. The full synthetic suite with `TMPDIR=/dev/shm` on Linux x86_64 and Python 3.13.5 passed 142 tests with 12 opt-in skips (exit 0). This change affects tests only.
+
 - 116 tests. 105 unit tests pass on Python 3.10, 3.11, 3.12, 3.13 and 3.14 (synthetic; session 4 first re-ran the session 3 suite independently: 94/94 with 6 lab tests skipped). 6 Dovecot lab tests pass against a real, isolated Dovecot 2.3.21; 5 Duplicity lab tests (4 pass locally with Duplicity 3.2.2 without root; the restore → Dovecot import test needs root + Dovecot and has not run yet). Lab command: `sudo MIAB_LAB_DOVECOT=1 MIAB_LAB_DUPLICITY=1 python3 -m unittest discover -s tests -p 'test_lab_*.py' -v`.
 - GitHub Actions: unit tests on 3.10/3.12/3.13/3.14, a packaging smoke test, and the lab job on Ubuntu 24.04 (Dovecot 2.3 and Duplicity), which fails if any lab test is skipped; it passed 12/12 including restore → Dovecot import → message-level match → catch-up (run 48842826743). The mailcow lab workflow passed 37/37 (run 48846462031).
 - No live MIAB, mailcow or Nextcloud evidence. No production access and no real data.
