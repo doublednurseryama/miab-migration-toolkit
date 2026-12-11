@@ -19,6 +19,8 @@ Status: design plus an offline plan generator (`sync_plan.py`). Nothing in this 
 
 The target Dovecot pulls with `doveadm sync -1 -R -u {ACCOUNT} ssh … {SOURCE_SSH_USER}@{SOURCE_HOST} doveadm dsync-server -u {ACCOUNT}`. On mailcow, run it inside the Dovecot container (`docker compose exec -T dovecot-mailcow …`) with the key and `known_hosts` mounted read-only. SSH runs with `BatchMode`, `IdentitiesOnly` and strict host-key checking.
 
+The SSH follow-up adds a disposable hosted test with a separate loopback-only daemon, ephemeral keys and a forced command. It exercises a successful transfer, denial for a non-allowlisted account and unrelated command, and rejection of a mismatched host key. The fixture requires `MIAB_LAB_SSH=1` in addition to the Dovecot lab opt-in. Hosted validation is tracked on the SSH lab branch.
+
 On the source (only after approval), a dedicated key is restricted in `authorized_keys`:
 
 ```
