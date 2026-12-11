@@ -16,7 +16,9 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends duplicity gnupg
+          sudo apt-get install -y -q --no-install-recommends duplicity gnupg dovecot-core openssh-server openssh-client
+          sudo systemctl disable --now dovecot ssh.socket ssh 2>/dev/null || true
+          id vmail || sudo useradd -r -u 5000 -U -d /nonexistent -s /usr/sbin/nologin vmail
           docker version --format '{{.Server.Version}}'
           docker compose version --short
       - name: Run lab
