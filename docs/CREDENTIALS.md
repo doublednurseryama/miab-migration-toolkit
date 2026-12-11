@@ -56,7 +56,7 @@ All methods remain available; the plan records one per account and the owner cho
 | Method | How | Status |
 |---|---|---|
 | `preserve_source_hash` via guarded SQL import | `hash-import` (compare-and-swap, gate precondition, read-back) | lab-verified (SHA512-CRYPT) |
-| `preserve_source_hash` via pre-hashed API password | `edit/mailbox` with `password`/`password2` set to the `{SHA512-CRYPT}` value; mailcow's `hash_password()` stores prefixed values unchanged | lab test in P8; no concurrency check, and it sets `passwd_update` |
+| `preserve_source_hash` via pre-hashed API password | `edit/mailbox` with `password`/`password2` set to the `{SHA512-CRYPT}` value; mailcow's `hash_password()` stores prefixed values unchanged | lab-verified (P8, run 48857004856); no concurrency check, and it sets `passwd_update` |
 | `unique_temporary_credential` | random temporary password delivered out of band, forced change | planned |
 | `coordinated_rotation` | service accounts, rotated with their consumers | planned |
 | `mailcow_shared_no_login` | `shared=1` mailbox without login | lab-verified |
