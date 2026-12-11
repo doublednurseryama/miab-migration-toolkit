@@ -11,11 +11,30 @@ from pathlib import Path
 import sqlite3
 import sys
 
-from inventory import UnsupportedSchema, classify_aliases, inventory, source_facts, _domain
+from inventory import UnsupportedSchema, classify_aliases, inventory_with_facts, _domain
+from snapshot import snapshot_checks
+from storage_inventory import storage_inventory
 from target_inventory import summarize, target_facts
 
 STATUSES = ("ok", "info", "action_required", "decision_required", "unknown", "blocker")
 VERIFIED_IMPORT_SCHEMES = frozenset()  # Nothing verified in a lab yet; a prefix is not proof.
+# mailcow documentation (docs.mailcow.email/models/model-passwd), not lab evidence:
+# schemes mailcow/Dovecot can verify from a stored hash, and which the docs mark SOGo compatible.
+MAILCOW_DOC_VERIFY = frozenset({"BLF-CRYPT", "SSHA512", "SHA512-CRYPT", "SHA256-CRYPT", "ARGON2I", "ARGON2ID"})
+MAILCOW_DOC_SOGO = frozenset({"SHA512-CRYPT", "SHA256-CRYPT", "ARGON2I", "ARGON2ID"})
+
+
+def scheme_doc_classes(scheme_counts):
+    """Aggregate source scheme counts by what mailcow documentation claims (unverified)."""
+    classes = {"doc_verify_and_sogo": 0, "doc_verify_not_sogo": 0, "not_documented_or_unknown": 0}
+    for scheme, count in scheme_counts.items():
+        if scheme in MAILCOW_DOC_SOGO:
+            classes["doc_verify_and_sogo"] += count
+        elif scheme in MAILCOW_DOC_VERIFY:
+            classes["doc_verify_not_sogo"] += count
+        else:
+            classes["not_documented_or_unknown"] += count
+    return classes
 
 
 def _check(checks, name, status, **counts):
@@ -139,9 +158,35 @@ def compare(src, tgt):
     return checks
 
 
-def report(db, api_dir, mailboxes_root=None):
-    src_summary = inventory(db, mailboxes_root)
-    src = source_facts(db, mailboxes_root)
+def storage_checks(checks, storage):
+    """Add checks from an aggregate storage_inventory result."""
+    _check(checks, "mail_storage", "info", accounts=storage["maildir_accounts"],
+           messages=storage["messages"], bytes=storage["message_bytes"], folders=storage["folders"])
+    tmp = storage["accounts_with_tmp_files"]
+    _check(checks, "in_flight_deliveries", "info" if tmp else "ok", accounts=tmp,
+           note="tmp/ files suggest a live snapshot; take a consistent copy before sync")
+    odd = storage["unreadable_entries"] + storage["symlinks_skipped"] + storage["directories_without_maildir"]
+    _check(checks, "storage_anomalies", "decision_required" if odd else "ok",
+           unreadable=storage["unreadable_entries"], symlinks_skipped=storage["symlinks_skipped"],
+           directories_without_maildir=storage["directories_without_maildir"])
+    sieve = storage["sieve"]
+    if sieve is None:
+        _check(checks, "sieve_filters", "unknown", detail="sieve root not provided")
+        return
+    active = sieve["accounts_with_active_script"]
+    other = sieve["required_extension_counts"].get("other", 0)
+    broken = sieve["active_links_outside_root_or_dangling"] + sieve["unreadable_entries"] + sieve["oversize_scripts_skipped"]
+    status = "decision_required" if other or broken else "action_required" if active else "ok"
+    _check(checks, "sieve_filters", status, accounts_with_active_script=active,
+           unrecognized_extensions=other, redirecting_scripts=sieve["scripts_using_redirect"],
+           broken_or_skipped=broken, note="import via ManageSieve after target verification")
+    globals_ = sieve["global_before_scripts"] + sieve["global_after_scripts"]
+    _check(checks, "global_sieve_scripts", "info" if globals_ else "ok", count=globals_,
+           note="server-wide MIAB scripts are not migrated; compare with mailcow defaults")
+
+
+def report(db, api_dir, mailboxes_root=None, sieve_root=None):
+    src_summary, src = inventory_with_facts(db, mailboxes_root)  # one consistent snapshot
     tgt = target_facts(api_dir)
     checks = compare(src, tgt)
     schemes = src_summary["password_scheme_counts"]
@@ -151,7 +196,9 @@ def report(db, api_dir, mailboxes_root=None):
     unverified = sum(v for k, v in schemes.items() if k != "unknown" and k not in VERIFIED_IMPORT_SCHEMES)
     _check(checks, "password_hash_import", "blocker" if unknown else "unknown" if unverified else "ok",
            recognized_prefix=recognized, unrecognized=unknown, lab_verified=recognized - unverified,
-           note="unrecognized schemes need individual reset or approved exception")
+           **scheme_doc_classes(schemes),
+           note="mailcow API cannot import hashes; see docs/CREDENTIALS.md. "
+                "Unrecognized schemes need individual reset or approved exception")
     mfa = src_summary["mfa_records"]
     _check(checks, "mfa", "unknown" if mfa is None else "action_required" if mfa else "ok",
            records=mfa, note="MFA secrets are not migrated; plan re-enrollment")
@@ -169,12 +216,18 @@ def report(db, api_dir, mailboxes_root=None):
         _check(checks, "target_data_quality", "unknown",
                malformed_records=sum(tgt["malformed_records"].values()),
                missing_fields=sum(tgt["missing_fields"].values()))
+    checks.extend(snapshot_checks(db, api_dir))
+    storage = None
+    if mailboxes_root is not None:
+        storage = storage_inventory(mailboxes_root, sieve_root)
+        storage_checks(checks, storage)
     totals = {s: sum(1 for c in checks if c["status"] == s) for s in STATUSES}
     return {
         "schema_version": 1,
         "scope": "offline-compatibility-report",
         "source": src_summary,
         "target": summarize(tgt),
+        "storage": storage,
         "checks": checks,
         "status_totals": totals,
         "migration_ready": False,
@@ -186,12 +239,13 @@ def main(argv=None):
     parser.add_argument("--db", required=True, type=Path, help="Source users.sqlite snapshot")
     parser.add_argument("--api-dir", required=True, type=Path, help="Saved mailcow API responses")
     parser.add_argument("--mailboxes-root", type=Path, help="Optional source mail/mailboxes path")
+    parser.add_argument("--sieve-root", type=Path, help="Optional source mail/sieve path (needs --mailboxes-root)")
     args = parser.parse_args(argv)
     if not args.api_dir.is_dir():
         print("Compatibility report failed: snapshot directory unavailable.", file=sys.stderr)
         return 2
     try:
-        result = report(args.db, args.api_dir, args.mailboxes_root)
+        result = report(args.db, args.api_dir, args.mailboxes_root, args.sieve_root)
     except (OSError, sqlite3.Error, UnsupportedSchema):
         print("Compatibility report failed: unavailable source or unsupported schema.", file=sys.stderr)
         return 2

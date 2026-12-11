@@ -140,7 +140,7 @@ class TargetInventoryTests(Base):
                                                 "version": "malformed"})
         self.assertEqual(r["mailboxes"], 1)
         self.assertEqual(r["malformed_records"], {"mailboxes": 2, "mailboxes.duplicate": 1})
-        self.assertEqual(r["missing_fields"], {"mailboxes.active": 1, "mailboxes.quota": 2})
+        self.assertEqual(r["missing_fields"], {"mailboxes.active": 1, "mailboxes.messages": 2, "mailboxes.quota": 2})
         self.assertEqual(r["mailbox_active_counts"], {"unknown": 1})
         self.assertIsNone(r["domains"])
         self.assertNoLeak(r)
@@ -173,6 +173,8 @@ class CompatibilityTests(Base):
         p = c["password_hash_import"]
         self.assertEqual((p["status"], p["recognized_prefix"], p["unrecognized"], p["lab_verified"]),
                          ("blocker", 4, 1, 0))
+        self.assertEqual((p["doc_verify_and_sogo"], p["doc_verify_not_sogo"], p["not_documented_or_unknown"]),
+                         (3, 1, 1))
         self.assertEqual(c["mfa"]["status"], "action_required")
         self.assertEqual(c["admin_privileges"]["count"], 1)
         self.assertEqual(c["archived_mailboxes"]["count"], 1)

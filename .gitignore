@@ -8,3 +8,6 @@ __pycache__/
 config.local.*
 reports/
 .handoff/
+build/
+*.egg-info/
+dist/
