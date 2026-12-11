@@ -26,6 +26,31 @@ Run 48846462031 (commit 897a731): **37 of 37 checks passed**, with no failed, sk
 | P11 (webmail lock) | (run 48876146711, 146/146) A mailbox created with the default policy's flags (`sogo_access=0`) is not redirected to webmail after its forced change. gate-status proposes `sogo_access` with the protocols, access-restore releases it with exact read-back, and webmail and IMAP then work. **Known limitation, asserted:** the SSO URL `/sogo-auth.php?login=` still opens webmail while locked (redirect-only lock). |
 | P12 (task 6) | Access-control semantics behind account suspension (run 48876151924, 167/167). A `protocol_access` list `[imap,pop3,smtp,sieve]` switches `eas_access` and `dav_access` to 0, and DAV/EAS then answer 401; explicit single `*_access` fields change only the named flags. `active` is tri-state: at 2, IMAP login is refused and mail is still accepted; an edit without `active` keeps 2, while `active=1` activates the mailbox. After suspension (flags 0, then kick), a **cached IMAP login with the current password still succeeds** until `doveadm auth cache flush`; an unused service (POP3) and DAV/EAS are refused at once. |
 | P13 (task 7) | Complete automated rehearsal and recovery (`lab/rehearsal.py`, run 48880644471, 196/196, 0 skipped). A MIAB-layout source is planned with `plan` and `sync_plan` using the same policy and inputs (default transport `ssh-dsync-push`), and applied by a lab harness: staged `active=2` mailboxes, gated, webmail locked, preserved hashes sent pre-hashed; re-plan all `exists_skip`. The rendered push templates run over real SSH, with message-level checks after every sync. **Interruption:** the initial copy was killed after 64 of 1500 messages; the incremental template then completed it with 0 missing, 0 extra and 0 UID changes. **Transport down:** the sync fails (rc 75), the target is unchanged, and it succeeds once SSH is back. **Cutover:** activation changes only `active`; mail arrives on mailcow; the final sync copies the late source mail and keeps the new mail (1 `uid_changed`, as expected). Gated preserved password, forced change, gate-status, access-restore (protocols and webmail); aliases deliver; a destination may not send as an alias with `permitted_senders`. |
+| P13 additions (owner priorities 1–5) | (run 48896759545 on e734e1c, 217/217, 0 skipped) Toolkit commands only, the provisioning executor, cutover rollback, Sieve import and external inbound SMTP; details in the section below. |
+
+## P13 additions (owner priorities 1–5)
+
+The rehearsal runs only toolkit commands as subprocesses:
+- `capture`, `plan`, `sync-plan`, `verify-messages`, `gate-status` and `access-restore`;
+- `provision-apply`: dry run with 7 `would_apply` and nothing written; execute with 7 `applied_verified`; re-run with 7 `already_applied`; receipts without secrets.
+
+**Cutover rollback:** the reverse template brings mail delivered to mailcow after cutover, and a flag set there, back to the source. mailcow is unchanged, and the two sides then agree on 9 messages.
+
+**Sieve import:**
+- `sieve-import` dry run writes nothing; execute imports and verifies 2 scripts and activates the source's active one; the re-run is idempotent.
+- A message matching the imported rule is filed into the rule's folder.
+- `doveadm sieve get` frames the content with a `sieve script:` header line, which is stripped before comparing.
+
+**External inbound SMTP:**
+- An outside MTA is simulated by a network namespace routed through the host (198.51.100.2; postfix observed that address).
+- Unknown user: `550 5.1.1`. Relay: `454 4.7.1 Relay access denied`.
+- Probes were greylisted (`451 4.7.1`), retried once after 330 s with the same message, accepted, and delivered into the mailbox and through the alias.
+
+**Finding — proxied source is trusted:** a client on another Docker bridge arrives through Docker's proxy as mailcow's gateway, 172.22.1.1. mailcow trusts that subnet (`mynetworks_style = subnet`), so relaying is accepted on that path. Any path that proxies connections to mailcow and rewrites the client address must not exist in production.
+
+**Lab-only configuration for the external probe (restored afterwards):**
+- postscreen DNSBL disabled through `dns_blocklists.cf`; the documentation-range address is on Spamhaus lists;
+- A, MX and PTR records for the synthetic sender added through `unbound.conf`.
 
 ## Failed runs (kept as evidence)
 
@@ -44,10 +69,17 @@ Run 48846462031 (commit 897a731): **37 of 37 checks passed**, with no failed, sk
 | 48865291001 | 87/88 | Incremental check counted one `uid_changed` after mailcow had received its own mail (expected dsync behaviour; check made precise). |
 | 48856351186 | 16/17 | Stopped in P3: the lab's concurrency helper overrode `swap()` without the new `regate` argument (lab defect; fixed in 1936dcb). |
 | 48845801751 | 34/35 | DAV still answered 403 to valid logins (401 when gated): nginx's `sogo-auth.php` accepted the login, but SOGo did not know the domain. SOGo builds its per-domain user sources only at container start (`bootstrap-sogo.sh`), and `add/domain` restarts it only with `restart_sogo`. |
+| 48887626655 (attempt 1) | 0/1 | Runner: host port 443 already in use before any check (infrastructure); attempt 2 passed 201/201. |
+| 48888376329, 48889249015 | 206/209, 207/212 | `sieve-import --execute` read back a framed script (readback mismatch); relay probe from a container accepted (source proxied as 172.22.1.1, see P13 finding). |
+| 48890493824 | 207/213 | Diagnostics: script framing (+14 bytes); postfix observed 172.22.1.1 even via the host's primary address. |
+| 48891755720 | 207/214 | External client reached postfix, but every RCPT got 450: `.invalid` sender fails `reject_unknown_sender_domain`. Sieve header form still unhandled. |
+| 48892978457 | 212/214 | postscreen refused the documentation-range client via zen.spamhaus.org (lab environment). |
+| 48894038117 | 214/216 | Sender in a domain mailcow serves: 554 5.7.1 for unauthenticated mail (spoof protection); lab sender changed. |
+| 48895393270 | 214/216 | Probes greylisted (451 4.7.1) at DATA; the probe gained opt-in retries with the same message. |
 
 **Operational requirement:** create every domain with `restart_sogo=1` (or restart `sogo-mailcow` afterwards). mailcow's API description says "SOGo sees the new domain only after a restart", and the default is 0. Without it, DAV and ActiveSync for that domain fail with 403 even for correct passwords. The planner now sets `restart_sogo: 1` on every `create_domain`.
 
 ## Not covered by this lab
 
-- The dsync wrapper over SSH, alias-domain equivalence, and app passwords.
+- App passwords; Nextcloud (the `nextcloud-auth-plan` templates are not lab-verified); DNSBL and greylisting behaviour from real external addresses.
 - Real MIAB data, real backups, remote backends, production sizes and timing.

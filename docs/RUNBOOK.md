@@ -44,6 +44,9 @@ Decisions file (private; placeholders only shown):
 6. **Pre-cutover.** Lower the DNS TTLs well ahead. Freeze account changes on the source. Take a final run and evaluate the gates. Get explicit go/no-go approval.
 7. **Cutover** (separate approval). Switch MX and client host names, and check SPF, DKIM, DMARC, PTR and TLS. Watch the MIAB queue and late deliveries. Run final one-way syncs until the source is quiet.
 8. **Post-cutover verification.** Run `verify_sync.py` per account, test logins and mail flow in both directions, check queues, compare Nextcloud and DAV access if applicable, and check user-reported issues.
+   Inbound mail from outside, with separate approval for any production host:
+   - Run `miabmig inbound-smtp-test` from a host outside the target's networks, with a sender domain that has DNS. Unknown users must be refused, relay probes must be refused, and probes must be accepted (`--retry-deferred` for greylisting).
+   - On the target, confirm that postfix logs the real client address. If a proxy rewrites it to mailcow's Docker gateway, mailcow trusts that client and relays for it (lab P13 finding).
 9. **Rollback window.** Keep MIAB intact (do not delete source data) and backups retained for the agreed period. The rollback criteria and procedure were rehearsed in phase 4.
 10. **Decommission** (separate approval). Only after acceptance and the retention period.
 
