@@ -136,6 +136,48 @@ def sieve_auth_outcome(line):
 FETCH_FIELDS = "mailbox uid guid size.virtual flags hdr.message-id"
 
 
+class LabWebRedirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self):
+        self.hops = []
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        destination = urllib.parse.urlsplit(newurl)
+        if destination.scheme != "https" or destination.netloc != HOST:
+            raise ValueError("redirect left the disposable HTTPS lab")
+        self.hops.append((urllib.parse.urlsplit(req.full_url).path, destination.path))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def web_csrf(html):
+    match = re.search(r"csrf_token\W{1,6}([0-9a-f]{64})", html)
+    return match.group(1) if match else ""
+
+
+def sogo_login_form(html, user, password):
+    # The pinned mailcow template renders the initial public login without a CSRF token.
+    if 'name="login_user"' not in html or 'name="pass_user"' not in html:
+        raise ValueError("mailcow login form missing")
+    form = {"login_user": user, "pass_user": password}
+    csrf = web_csrf(html)
+    if csrf:
+        form["csrf_token"] = csrf
+    return urllib.parse.urlencode(form).encode()
+
+
+def sogo_web_result(user, status, url, content_type, hops):
+    if ("/sogo-auth.php", "/") in hops:
+        return "refused", "mailcow declined the SSO handoff"
+    path = urllib.parse.unquote(urllib.parse.urlsplit(url).path)
+    view = path.removeprefix(f"/SOGo/so/{user}/").split("/", 1)[0]
+    if (("/sogo-auth.php", "/SOGo/so/") in hops and status == 200 and content_type == "text/html"
+            and view in ("Mail", "Calendar", "Contacts")):
+        return "ok", "authenticated SOGo module loaded"
+    module_url = path.startswith("/SOGo/so/")
+    handoff = ("/sogo-auth.php", "/SOGo/so/") in hops
+    return "error", f"unexpected SOGo web response: HTTP {status}, handoff={handoff}, module_url={module_url}"
+FETCH_FIELDS = "mailbox uid guid size.virtual flags hdr.message-id"
+
+
 class LabCommandError(RuntimeError):
     pass
 
@@ -581,6 +623,26 @@ class Lab:
             return "refused", f"status={e.code}"
         return ("ok" if path.startswith(f"/SOGo/so/{user}") else "refused"), f"path={path.split('/', 4)[:4]}"
 
+    def sogo_session(self, user, password):
+        """Follow mailcow's web SSO handoff using a new synthetic browser session."""
+        redirect = LabWebRedirect()
+        try:
+            opener = urllib.request.build_opener(redirect, urllib.request.ProxyHandler({}),
+                                                 urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+                                                 urllib.request.HTTPSHandler(context=self.tls()))
+            root = f"https://{HOST}/"
+            with opener.open(root, timeout=20) as response:
+                data = sogo_login_form(response.read(1024 * 1024).decode("utf-8", "replace"), user, password)
+            with opener.open(root, data=data, timeout=20) as response:
+                if response.status != 200:
+                    return "error", "unexpected mailcow login response"
+            route = "sogo-auth.php?" + urllib.parse.urlencode({"login": user})
+            with opener.open(root + route, timeout=20) as response:
+                return sogo_web_result(user, response.status, response.geturl(), response.headers.get_content_type(),
+                                       redirect.hops)
+        except (OSError, ValueError) as exc:
+            return "error", type(exc).__name__
+
     def sogo_direct(self, user, password):
         """SOGo's own login form; mailcow sets random SOGo passwords, so this should never succeed."""
         req = urllib.request.Request(f"https://{HOST}/SOGo/connect", method="POST",
@@ -620,7 +682,8 @@ class Lab:
         landed = login(o, self.pw["open"])
         self.check("P4", "preserved_hash_ui_login_lands_in_sogo", landed.startswith(f"/SOGo/so/{o}"),
                    path=landed.split("/", 4)[:4])
-        self.expect("P4", "preserved_hash_sogo_web_sso", lambda u, _p: self.sogo_web(page, u), o, "", "ok")
+        self.expect("P4", "preserved_hash_sogo_web_sso", self.sogo_session, o, self.pw["open"], "ok")
+        self.expect("P4", "wrong_password_sogo_web_refused", self.sogo_session, o, self.pw["wrong"], "refused")
         self.expect("P4", "sogo_direct_login_not_available", self.sogo_direct, o, self.pw["open"], "refused")
         self.expect("P4", "wrong_password_imap_refused", self.imap, o, self.pw["wrong"], "refused")
         self.expect("P4", "temporary_api_password_replaced", self.imap, o, self.pw["temp"], "refused")
@@ -832,6 +895,7 @@ def _p8(lab):
     landed = login(g, lab.pw["gated"])
     lab.check("P8", "after_rollback_ui_login_not_sent_to_sogo", not landed.startswith("/SOGo/"),
               path=landed.split("/", 4)[:4])
+    lab.expect("P8", "rollback_forced_change_blocks_sogo_web", lab.sogo_session, g, lab.pw["gated"], "refused")
     lab.expect("P8", "source_password_gated_again_imap", lab.imap, g, lab.pw["gated"], "refused")
     state, _ = lab.api().mailbox(g)
     lab.check("P8", "forced_change_and_gate_restored", state["force_pw_update"] == "1"
