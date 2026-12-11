@@ -569,8 +569,23 @@ def run(lab, fetch_fields, host, base_domain):
             subprocess.run(cmd, check=True, capture_output=True, timeout=30)
         time.sleep(6)  # keep the proxied probe's log lines out of this window
         since = time.time()
+        # Content-filter view of a probe-like message from this client (symbols and score only; synthetic).
+        sample = (f"From: probe@probe-sender.test\r\nTo: {h2}\r\nSubject: inbound delivery probe sample\r\n"
+                  f"Message-ID: <inbound-probe-sample@probe-sender.test>\r\nDate: {email.utils.formatdate()}\r\n"
+                  "\r\nSynthetic inbound delivery probe from the migration toolkit.\r\n")
+        sc = lab.sh("docker", "compose", "exec", "-T", "rspamd-mailcow", "rspamc", "-j", "--ip", ext, "--helo",
+                    "probe-sender.test", "--from", "probe@probe-sender.test", "--rcpt", h2, "symbols",
+                    input_text=sample, check=False)
+        try:
+            scan = json.loads(sc.stdout)
+            check("info_rspamd_view_of_probe", True, score=scan.get("score"), action=scan.get("action"),
+                  symbols=sorted(scan.get("symbols", {}))[:40])
+        except ValueError:
+            check("info_rspamd_view_of_probe", True, unparsed=sc.stdout[-300:])
+        since = time.time()
         r = subprocess.run(["ip", "netns", "exec", ns, sys.executable, "-B", str(ROOT / "miabmig.py"), *args,
-                            "--out", str(inbound / "external.json")], capture_output=True, text=True, timeout=600)
+                            "--retry-deferred", "1", "--retry-wait", "330",
+                            "--out", str(inbound / "external.json")], capture_output=True, text=True, timeout=1500)
         clients = observed(since)
     finally:
         subprocess.run(["ip", "netns", "del", ns], capture_output=True)
@@ -591,7 +606,7 @@ def run(lab, fetch_fields, host, base_domain):
     check("cli_inbound_smtp_as_expected_from_outside", r.returncode == 0 and sm.get("verdict") == "inbound_as_expected",
           rc=r.returncode, tls=sm.get("tls"), accepted=sm.get("recipients_accepted"),
           unknown_rejected=sm.get("unknown_rejected"), relay_refused=sm.get("relay_refused"),
-          deferred=sm.get("deferred"), stderr=lab.redact(r.stderr)[-300:])
+          deferred=sm.get("deferred"), retried=sm.get("retried"), stderr=lab.redact(r.stderr)[-300:])
     codes = {d["kind"]: d.get("code") for d in res.get("details", [])}
     replies = [(d["kind"], d.get("code"), d.get("reply")) for d in res.get("details", [])]
     check("inbound_unknown_user_5xx_and_relay_refused", isinstance(codes.get("expect_reject"), int)

@@ -19,7 +19,8 @@ target's MX port (25, no authentication) and reports what the target did:
   certificate is verified only with `--ca-file`; otherwise TLS is
   opportunistic, as between real mail servers, and reported unverified.
 - 4xx answers are recorded as deferred (greylisting, rate limits), never as
-  accepted. Stdout carries counts only; per-address results go to a new 0600
+  accepted. `--retry-deferred N` retries them with the identical message
+  after `--retry-wait` seconds, as a sending MTA would (default: no retry). Stdout carries counts only; per-address results go to a new 0600
   `--out` file. Nothing secret is sent or stored.
 Hosts must be lab names (.test, .invalid, .example, .localhost or loopback):
 probing production MX hosts is not authorized here.
@@ -35,6 +36,7 @@ import smtplib
 import socket
 import ssl
 import sys
+import time
 
 from hash_import import ImportRefused, check_lab_hostname
 from plan import PlanRefused, _inside_git_worktree
@@ -94,7 +96,8 @@ def _cls(code):
     return "accepted" if 200 <= code < 300 else "deferred" if 400 <= code < 500 else "rejected"
 
 
-def deliver(session, sender, rcpt):
+def deliver(session, sender, rcpt, message=None):
+    mid, text = message or probe_message(sender, rcpt, session.helo)
     c = session.open()
     try:
         code, msg = c.mail(sender)
@@ -103,7 +106,6 @@ def deliver(session, sender, rcpt):
         code, msg = c.rcpt(rcpt)
         if _cls(code) != "accepted":
             return {"result": f"rcpt_{_cls(code)}", "code": code, "reply": _reply(msg)}
-        mid, text = probe_message(sender, rcpt, session.helo)
         code, msg = c.data(text.encode())
         return {"result": "delivered_accepted" if _cls(code) == "accepted" else f"data_{_cls(code)}",
                 "code": code, "message_id": mid, "reply": _reply(msg)}
@@ -131,11 +133,22 @@ def rcpt_only(session, sender, rcpt):
             pass
 
 
-def run(session, sender, recipients, expect_reject, relay_probes):
+def run(session, sender, recipients, expect_reject, relay_probes, retries=0, wait=330, sleep=time.sleep):
     details, counts = [], {"recipients_accepted": 0, "recipients_failed": 0, "unknown_rejected": 0,
                            "unknown_not_rejected": 0, "relay_refused": 0, "open_relay": 0, "deferred": 0}
+    messages = {rcpt: probe_message(sender, rcpt, session.helo) for rcpt in recipients}
+    results = {rcpt: dict(deliver(session, sender, rcpt, messages[rcpt]), attempts=1) for rcpt in recipients}
+    for _ in range(retries):  # as an MTA retries the same message after greylisting or another 4xx
+        pending = [r for r in recipients if "deferred" in results[r]["result"]]
+        if not pending:
+            break
+        sleep(wait)
+        for rcpt in pending:
+            results[rcpt] = dict(deliver(session, sender, rcpt, messages[rcpt]),
+                                 attempts=results[rcpt]["attempts"] + 1, first_deferral=results[rcpt].get("reply"))
     for rcpt in recipients:
-        r = dict(deliver(session, sender, rcpt), kind="recipient", address=rcpt)
+        r = dict(results[rcpt], kind="recipient", address=rcpt)
+        r.setdefault("message_id", messages[rcpt][0])
         counts["recipients_accepted" if r["result"] == "delivered_accepted" else "recipients_failed"] += 1
         details.append(r)
     for rcpt in expect_reject:
@@ -149,6 +162,7 @@ def run(session, sender, recipients, expect_reject, relay_probes):
         counts["open_relay" if r["result"] == "open_relay" else "relay_refused"] += 1
         details.append(r)
     counts["deferred"] = sum(1 for d in details if "deferred" in d["result"])
+    counts["retried"] = sum(1 for d in details if d.get("attempts", 1) > 1)
     ok = (counts["recipients_failed"] == 0 and counts["unknown_not_rejected"] == 0 and counts["open_relay"] == 0
           and counts["recipients_accepted"] == len(recipients))
     summary = {"schema_version": 1, "scope": "inbound-smtp-test", "tls": session.tls, **counts,
@@ -170,6 +184,9 @@ def main(argv=None):
     parser.add_argument("--starttls", choices=("required", "optional", "off"), default="required")
     parser.add_argument("--ca-file", type=Path, help="Verify the target certificate with this CA")
     parser.add_argument("--timeout", type=float, default=60)
+    parser.add_argument("--retry-deferred", type=int, default=0, choices=range(0, 4),
+                        help="Retry 4xx-deferred probes with the same message this many times (default 0)")
+    parser.add_argument("--retry-wait", type=int, default=330, help="Seconds before each retry (greylisting: >300)")
     parser.add_argument("--out", type=Path, help="New private 0600 file for per-address results")
     args = parser.parse_args(argv)
     try:
@@ -181,7 +198,7 @@ def main(argv=None):
         if args.out and _inside_git_worktree(args.out.absolute()):
             raise ProbeRefused("refusing to write results inside a Git worktree")
         session = Session(host, args.port, args.helo, args.starttls, args.ca_file, args.timeout)
-        summary, details = run(session, sender, *groups)
+        summary, details = run(session, sender, *groups, retries=args.retry_deferred, wait=args.retry_wait)
         if args.out:
             fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:

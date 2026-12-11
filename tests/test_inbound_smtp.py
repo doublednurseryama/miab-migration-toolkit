@@ -76,6 +76,26 @@ class InboundSmtpTests(unittest.TestCase):
         self.assertEqual((summary["deferred"], summary["verdict"]), (1, "inbound_unexpected"))
         self.assertEqual(details[0]["result"], "data_deferred")
 
+    def test_retry_resends_the_same_message(self):
+        FakeSMTP.greylist = True
+        sent = []
+        real = FakeSMTP.data
+
+        def data(fake, text):
+            sent.append(text)
+            if len(sent) == 2:
+                FakeSMTP.greylist = False
+            return real(fake, text)
+        FakeSMTP.data = data
+        self.addCleanup(setattr, FakeSMTP, "data", real)
+        waits = []
+        summary, details = ib.run(self.s, "p@x.invalid", ["b@one.invalid"], [], [], retries=2, wait=1,
+                                  sleep=waits.append)
+        self.assertEqual((summary["verdict"], summary["retried"], details[0]["attempts"]),
+                         ("inbound_as_expected", 1, 2))
+        self.assertEqual(sent[0], sent[1])
+        self.assertEqual(waits, [1])
+
     def test_starttls_required(self):
         FakeSMTP.tls = False
         with self.assertRaises(ib.ProbeRefused):
