@@ -37,6 +37,10 @@ Warnings: `near_quota` (over 90 %), `in_flight_deliveries_in_snapshot`, `no_dove
 
 mailcow keeps mail at `/var/vmail/<domain>/<user>` (Maildir, Dovecot `mail_home`/`mail_location`) and enables Dovecot `mail_crypt` global encryption. Never copy Maildir files directly into the target volume: write only through the target Dovecot (dsync), and never compare byte sizes between source and target.
 
+## Sieve filters
+
+MIAB keeps each user's active script as `mail/sieve/<domain>/<user>.sieve`, a symlink into that user's script directory, outside the Maildir. A staged-Maildir dsync therefore does not carry Sieve scripts. With `--sieve-root`, the sync plan adds a per-account proposal: import the personal scripts with `doveadm sieve put -a` inside the target Dovecot after the mailbox exists, and activate only the script that was active on the source. Do not use mailcow's `add/filter` API for this: it creates administrator pre- or post-filters that run around the user's own filters, so the rule would change owner and editing rights. Warnings flag broken active links, unrecognized `require` extensions and scripts that `redirect` mail elsewhere. These need review, because forwarding rules and outbound policy may differ on the target.
+
 ## Command templates
 
 Templates use placeholders only (`{ACCOUNT}`, `{DOMAIN}`, `{LOCAL_PART}`, `{STAGING_ROOT}`) and are marked `unverified`. Any future apply step must quote substituted values, check the installed Dovecot version and its option semantics, and run inside the target's Dovecot environment.

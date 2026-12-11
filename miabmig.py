@@ -87,7 +87,8 @@ def run_all(db, api_dir, run_root, mailboxes_root=None, sieve_root=None, domains
     syncing = None
     if mailboxes_root is not None:
         syncing = step("sync_plan", "sync_plan.json",
-                       lambda: sync_plan.build_sync_plan(db, api_dir, mailboxes_root, domains, accounts, now))
+                       lambda: sync_plan.build_sync_plan(db, api_dir, mailboxes_root, domains, accounts, now,
+                                                         sieve_root))
     else:
         steps.append({"step": "sync_plan", "result": "skipped", "reason": "no mailboxes root"})
     if nextcloud_db is not None:

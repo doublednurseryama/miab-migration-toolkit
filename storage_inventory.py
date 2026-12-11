@@ -168,6 +168,38 @@ def scan_sieve(sieve_root, accounts=None):
     return stats, extensions
 
 
+def sieve_account_facts(sieve_root):
+    """Per-account Sieve facts keyed by address, in memory only. Never print."""
+    root = Path(sieve_root)
+    real_root = os.path.realpath(root)
+    facts = {}
+    for domain in os.scandir(root):
+        if not _is_dir(domain) or domain.name in ("global_before", "global_after"):
+            continue
+        for entry in os.scandir(domain.path):
+            if _is_dir(entry):
+                address = f"{entry.name}@{domain.name}".lower()
+                info = facts.setdefault(address, {"active": False, "scripts": 0, "labels": set(),
+                                                  "redirect": False, "broken_active_link": False})
+                info["scripts"] += sum(1 for f in os.scandir(entry.path)
+                                       if f.is_file(follow_symlinks=False) and f.name.endswith(".sieve"))
+            elif entry.name.endswith(".sieve") and (entry.is_symlink() or entry.is_file(follow_symlinks=False)):
+                address = f"{entry.name[:-6]}@{domain.name}".lower()
+                info = facts.setdefault(address, {"active": False, "scripts": 0, "labels": set(),
+                                                  "redirect": False, "broken_active_link": False})
+                target = os.path.realpath(entry.path)
+                if os.path.commonpath([real_root, target]) != real_root or not os.path.isfile(target):
+                    info["broken_active_link"] = True
+                    continue
+                text = _read_script(Path(target), Counter())
+                if text is None:
+                    info["broken_active_link"] = True
+                    continue
+                info["active"] = True
+                info["labels"], info["redirect"] = sieve_features(text)
+    return facts
+
+
 def storage_facts(mailboxes_root):
     """Per-account Counters keyed by address, for in-memory comparison only. Never print."""
     facts = {}

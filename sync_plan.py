@@ -27,11 +27,12 @@ import sys
 from compat import compare
 from inventory import UnsupportedSchema, source_facts
 from plan import MIB, PlanRefused, Planner, _snapshot_fingerprints, write_private
-from storage_inventory import storage_facts
+from storage_inventory import sieve_account_facts, storage_facts
 from target_inventory import target_facts
 
 SYNC_SCHEMA = 1
 NEAR_QUOTA = 0.9
+SIEVE_TEMPLATE = "doveadm sieve put -u {ACCOUNT} -a {SCRIPT_NAME} < {SCRIPT_FILE}"
 TEMPLATES = {
     "dsync_backup": "doveadm backup -R -u {ACCOUNT} maildir:{STAGING_ROOT}/{DOMAIN}/{LOCAL_PART}",
     "dsync_sync_one_way": "doveadm sync -1 -R -u {ACCOUNT} maildir:{STAGING_ROOT}/{DOMAIN}/{LOCAL_PART}",
@@ -44,7 +45,25 @@ def _phase(name, method, **extra):
             "template_status": "unverified", **extra}
 
 
-def plan_account(user, action, tgt_mailbox, storage):
+def sieve_item(info, warnings):
+    """Personal Sieve migration proposal for one account (never mailcow admin filters)."""
+    if info is None or (not info["active"] and not info["scripts"] and not info["broken_active_link"]):
+        return None
+    if info["broken_active_link"]:
+        warnings.append("sieve_active_link_broken")
+    if "other" in info["labels"]:
+        warnings.append("sieve_unrecognized_extension")
+    if info["redirect"]:
+        warnings.append("sieve_redirect_review")
+    return {"active_script": info["active"], "personal_scripts": info["scripts"],
+            "method": "doveadm_sieve_put", "command_template": SIEVE_TEMPLATE,
+            "template_status": "unverified",
+            "guard": ["import as the user's personal script after the mailbox exists; "
+                      "do not use mailcow admin pre/post filters for personal rules",
+                      "activate only the script that was active on the source"]}
+
+
+def plan_account(user, action, tgt_mailbox, storage, sieve=None):
     reasons, warnings = [], []
     stats = storage.get(user)
     if action is None or action["status"] not in READY:
@@ -89,22 +108,25 @@ def plan_account(user, action, tgt_mailbox, storage):
             "after MX cutover and once source delivery has stopped",
             "verify message counts, flags, folders and subscriptions on test logins"]),
     ]
+    sieve_plan = sieve_item((sieve or {}).get(user), warnings) if sieve is not None else None
     status = "blocked" if "target_mailbox_not_ready" in reasons else \
         "needs_decision" if reasons else "ready_for_review"
     return {"account": user, "status": status, "reasons": reasons, "warnings": warnings,
+            "sieve": sieve_plan,
             "target": target_state, "target_messages": target_messages, "quota_bytes": quota,
             "source": None if stats is None else {
                 k: stats[k] for k in ("messages", "bytes", "folders", "tmp_files", "has_uidlist")},
             "phases": phases}
 
 
-def build_sync_plan(db, api_dir, mailboxes_root, domains=None, accounts=None, now=None):
+def build_sync_plan(db, api_dir, mailboxes_root, domains=None, accounts=None, now=None, sieve_root=None):
     src, tgt = source_facts(db), target_facts(api_dir)
     storage = storage_facts(mailboxes_root)
+    sieve = sieve_account_facts(sieve_root) if sieve_root is not None else None
     planner = Planner(src, tgt, domains, accounts)
     actions = planner.build()
     by_obj = {a["object"]: a for a in actions if a["op"] == "create_mailbox"}
-    items = [plan_account(u, by_obj.get(u), (tgt["mailboxes"] or {}).get(u), storage)
+    items = [plan_account(u, by_obj.get(u), (tgt["mailboxes"] or {}).get(u), storage, sieve)
              for u in sorted(src["users"]) if planner.selected(u)]
     archived = sorted(a for a in storage if a not in src["users"] and planner.selected(a))
     blockers = [c["check"] for c in compare(src, tgt) if c["status"] == "blocker"]
@@ -141,6 +163,7 @@ def summary(plan):
         "reason_counts": dict(sorted(reasons.items())), "warning_counts": dict(sorted(warnings.items())),
         "initial_method_counts": dict(sorted(methods.items())),
         "source_bytes_planned": sum((i["source"] or {}).get("bytes", 0) for i in items),
+        "accounts_with_sieve_import": sum(1 for i in items if i.get("sieve")),
         "archived_maildirs_not_planned": len(plan["archived_maildirs_not_planned"]),
         "plan_blockers": plan["plan_blockers"],
     }
@@ -155,12 +178,14 @@ def main(argv=None):
                         help="New private file for the full plan (0600; not in a Git worktree)")
     parser.add_argument("--domain", action="append")
     parser.add_argument("--account", action="append")
+    parser.add_argument("--sieve-root", type=Path, help="Optional source mail/sieve for personal script plans")
     args = parser.parse_args(argv)
     if not args.api_dir.is_dir():
         print("Sync plan failed: snapshot directory unavailable.", file=sys.stderr)
         return 2
     try:
-        plan = build_sync_plan(args.db, args.api_dir, args.mailboxes_root, args.domain, args.account)
+        plan = build_sync_plan(args.db, args.api_dir, args.mailboxes_root, args.domain, args.account,
+                               sieve_root=args.sieve_root)
         write_private(plan, args.out)
     except PlanRefused as exc:
         print(f"Sync plan refused: {exc}.", file=sys.stderr)

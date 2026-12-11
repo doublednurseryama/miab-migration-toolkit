@@ -113,6 +113,30 @@ class SyncPlanTests(unittest.TestCase):
                              "--out", ROOT / "sync.json").returncode, 3)
         self.assertFalse((ROOT / "sync.json").exists())
 
+    def test_personal_sieve_proposals(self):
+        sieve = self.dir / "sieve"
+        (sieve / "one.invalid" / "alpha").mkdir(parents=True)
+        (sieve / "one.invalid" / "alpha" / "synthrules.sieve").write_text(
+            'require ["fileinto", "x-synthcustom"];\nredirect "synthdest@two.invalid";\n')
+        (sieve / "one.invalid" / "alpha" / "old.sieve").write_text("keep;")
+        os.symlink("alpha/synthrules.sieve", sieve / "one.invalid" / "alpha.sieve")
+        os.symlink("missing.sieve", sieve / "one.invalid" / "bravo.sieve")
+        plan = build_sync_plan(self.db, self.open_api, self.mail, domains=["one.invalid"], sieve_root=sieve)
+        i = {x["account"]: x for x in plan["accounts"]}
+        alpha = i["alpha@one.invalid"]
+        self.assertEqual((alpha["sieve"]["active_script"], alpha["sieve"]["personal_scripts"]), (True, 2))
+        self.assertEqual(alpha["sieve"]["method"], "doveadm_sieve_put")
+        self.assertIn("sieve_unrecognized_extension", alpha["warnings"])
+        self.assertIn("sieve_redirect_review", alpha["warnings"])
+        self.assertNotIn("alpha", alpha["sieve"]["command_template"])
+        self.assertIn("sieve_active_link_broken", i["bravo@one.invalid"]["warnings"])
+        self.assertFalse(i["bravo@one.invalid"]["sieve"]["active_script"])
+        self.assertIsNone(i["charlie@one.invalid"]["sieve"])
+        s = summary(plan)
+        self.assertEqual(s["accounts_with_sieve_import"], 2)
+        self.assertNotIn("synth", json.dumps(s))
+        self.assertIsNone(build_sync_plan(self.db, self.open_api, self.mail)["accounts"][0]["sieve"])
+
 
 if __name__ == "__main__":
     unittest.main()
