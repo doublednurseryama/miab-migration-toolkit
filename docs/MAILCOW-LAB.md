@@ -41,10 +41,13 @@ Run 48877328970 at `8e19703` passed 70/70 on the hardened code, including interr
 
 - Run 48878482507 at `10bd9b9` passed 77/77, adding ManageSieve STARTTLS authentication across the credential lifecycle.
 - Run 48878730048 at `170b009` passed 77/77, adding authenticated ActiveSync OPTIONS negotiation and explicit password denials. ActiveSync synchronization remains outside these checks.
-- The SOGo web follow-up tests the mailcow session handoff and a user-specific web module. Its hosted result is tracked separately.
+- Run 48880680518 at `9dc3e81` passed 77/77. It verified preserved and changed credentials reaching the correct SOGo web module and verified refusal after rollback and while a forced change was pending.
+- Run 48879745013 at `2d14038` passed 73/73 on its second attempt. The exact synthetic Message-ID reached the same local part through an active alias domain. The first attempt stopped before provisioning when the runner could not bind HTTPS port 443.
+- A separate hosted run, 48880579823 at `fd305a4`, passed 13/13 isolated Dovecot, Duplicity and OpenSSH tests. It exercised SSH transport into the restricted wrapper with four matching messages and checked denial cases.
 
 ## Not covered by this lab
 
-- ActiveSync synchronization and integrated SOGo web SSO evidence for the new probe until its hosted run completes.
-- The dsync wrapper over SSH, alias-domain equivalence, and app passwords.
+- ActiveSync synchronization and app passwords.
+- SSH from the mailcow Dovecot container to a MIAB host. The separate loopback OpenSSH test exercised the forced-command wrapper.
+- Full alias-domain equivalence across arbitrary routing rules. The active same-local-part case passed.
 - Real MIAB data, real backups, remote backends, production sizes and timing.

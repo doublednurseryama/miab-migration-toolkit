@@ -6,7 +6,18 @@ The credential hardening branch addresses MIAB-001 through MIAB-008. It adds dur
 
 Local verification on Python 3.13.5 and Linux x86_64 passed 152 tests with 12 opt-in lab skips and exit 0 (`TMPDIR=/dev/shm python3 -m unittest discover -s tests -v`). The initial merged-main baseline exposed the previously reported receipt timestamp-ordering flake. The reviewed branch uses receipt identity instead of filesystem timestamps. At `8e19703`, [hosted synthetic CI](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/48877328774) passed and the [isolated mailcow lab](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/48877328970) passed 70/70. The first hosted mailcow run passed 69/70 and exposed Dovecot’s explicit no-session exit status. The branch now distinguishes that outcome from errors and warnings. Negative-path tests cover a committed write with lost acknowledgement, failure to flush or revoke sessions, and interruption followed by concurrent state changes.
 
-Development scope is synthetic. Production access, migrations, backup storage and merges into main are outside the session scope. Separate branches passed 77/77 for ManageSieve authentication and 77/77 for ActiveSync authenticated capability negotiation. The next authorized action is to verify the SOGo web SSO branch in the disposable hosted lab. Actual SSH transport, alias-domain routing and ActiveSync synchronization remain open.
+The follow-up branches share the reviewed credential baseline. Each hosted result applies to the cited branch revision.
+
+| Coverage | Verified revision | Hosted evidence |
+| --- | --- | --- |
+| Guarded credential import, rollback and recovery | `8e19703` | [70/70 mailcow checks](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/48877328970) |
+| ManageSieve authentication over verified STARTTLS | `10bd9b9` | [77/77 mailcow checks](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/48878482507) |
+| ActiveSync authentication and OPTIONS negotiation | `170b009` | [77/77 mailcow checks](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/48878730048) |
+| SOGo web SSO and forced-change gates | `9dc3e81` | [77/77 mailcow checks](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/48880680518) |
+| Same-local-part delivery through an active alias domain | `2d14038` | [73/73 mailcow checks, second attempt](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/48879745013/attempts/2) |
+| Message-level dsync and refusal cases through restricted OpenSSH | `fd305a4` | [13/13 isolated Dovecot/Duplicity/SSH tests](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/48880579823) |
+
+Development scope is synthetic. The ActiveSync lab covers authentication and capabilities. Device synchronization, SSH from a mailcow container to a MIAB host, and production migration and recovery remain outside the evidence. The next authorized action is owner review of the published branches and their evidence before any main integration. Production operations and merging into main require separate authorization.
 
 Living Handoff governance was verified at `a841a9eb2cc6bce688d11ef9ec11fc16c8006978`. Continuity uses provisional Git and local records pending recovery and audit of the canonical journal. Session attribution is OpenAI Codex (GPT-6). Configured reasoning effort was unavailable.
 
