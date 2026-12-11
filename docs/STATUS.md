@@ -39,6 +39,9 @@ Schema basis, read from upstream source: mail-in-a-box @ b71c2e1 (setup/mail-use
 - GitHub Actions: unit tests on 3.10/3.12/3.13/3.14, a packaging smoke test, and the lab job on Ubuntu 24.04 (Dovecot 2.3 and Duplicity), which fails if any lab test is skipped; it passed 12/12 including restore → Dovecot import → message-level match → catch-up (run 48842826743). The mailcow lab workflow passed 37/37 (run 48846462031).
 - No live MIAB, mailcow or Nextcloud evidence. No production access and no real data.
 
+- Guarded hash import (`hash_import.py`, `miabmig hash-import`, lab only; docs/CREDENTIALS.md): plan-selected, strict pattern, all-or-nothing preflight, compare-and-swap write with read-back, auth-cache flush, no secrets on command lines or in receipts. The mailcow lab's P3 now uses it.
+- Planner: every `create_domain` carries `restart_sogo: 1` (required for DAV/EAS; README).
+
 ## Known gaps
 
 - No apply step, no sync execution, and no live API client beyond read-only `capture`. No Sieve import execution and no Nextcloud migration.

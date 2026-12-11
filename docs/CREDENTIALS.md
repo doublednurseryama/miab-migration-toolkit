@@ -31,6 +31,18 @@ Options can be mixed: unrecognized or unsupported schemes always fall back to op
 6. Test rollback: restore the previous hash and confirm that the old password fails and the new one works as expected.
 7. Record versions, results and residual risks. Only then add a scheme to `VERIFIED_IMPORT_SCHEMES` in `compat.py`, citing the lab record.
 
+## Guarded hash import (`miabmig hash-import`, lab only)
+
+mailcow's API accepts plaintext only, so preserved hashes are written to `mailbox.password` by `hash_import.py`, which reads the private provisioning plan and a read-only `users.sqlite` snapshot and runs on the mailcow host:
+
+- Only mailboxes the plan marks `credential: preserve_source_hash` with status `proposed`. Plan and source database must be files without group/other access.
+- The hash scheme must be lab-verified (`compat.VERIFIED_IMPORT_SCHEMES`) and match a strict pattern (SHA512-CRYPT: `$6$`, optional `rounds=`, salt up to 16, 86-character digest). That pattern is also what makes the SQL literal safe.
+- Preflight for all accounts before any write: the mailbox exists with `authsource=mailcow`, and `force_pw_update` and every gated `*_access` flag the plan sets still have the planned value. One failure refuses the whole run.
+- Default is preflight only. `--execute` writes with one compare-and-swap `UPDATE` per mailbox that applies only while the password fingerprint read in preflight and the gate attributes are unchanged; exactly one row must change, then the stored value is read back. A password changed in between is never overwritten (`changed_concurrently`, run stops).
+- Auth cache flushed after any write. `passwd_update` is not touched, so `gate-status` keeps waiting for the user's own change. Re-runs report `already_imported`.
+- SQL goes on stdin to `docker compose exec -T mysql-mailcow`, where the client reads the database password from the container's own environment; no hash or password is on a command line, in output or in the 0600 receipt. Exclusive lock; receipts are never overwritten.
+- `MAILCOW_HOSTNAME` in `mailcow.conf` must be a lab name (`.test`, `.invalid`, `.example`, `.localhost`, loopback). Production use is not authorized.
+
 Lab result (CI run 48846462031, docs/MAILCOW-LAB.md): steps 3–4 and 7 passed for SHA512-CRYPT over IMAP, POP3, SMTP and DAV, together with the forced change and flag release; `VERIFIED_IMPORT_SCHEMES` is now {SHA512-CRYPT}. Still open: SOGo web login, ManageSieve and EAS in step 4, and steps 5–6. When domains are created, SOGo must be restarted (`restart_sogo=1`), or DAV answers 403.
 
 ## Forced change on first login (owner requirement)
