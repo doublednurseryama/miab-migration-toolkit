@@ -50,6 +50,9 @@ TRANSPORTS = {
                         " {TARGET_SSH_USER}@{TARGET_HOST} doveadm dsync-server -u {ACCOUNT}",
         "dsync_sync_one_way": "doveadm sync -1 -u {ACCOUNT} ssh " + PUSH_SSH_OPTS +
                               " {TARGET_SSH_USER}@{TARGET_HOST} doveadm dsync-server -u {ACCOUNT}",
+        # Cutover rollback: one-way from mailcow back into the source (-R reverses the direction).
+        "dsync_reverse_one_way": "doveadm sync -1 -R -u {ACCOUNT} ssh " + PUSH_SSH_OPTS +
+                                 " {TARGET_SSH_USER}@{TARGET_HOST} doveadm dsync-server -u {ACCOUNT}",
     },
     # PULL (below) needs an SSH client inside the target Dovecot; the stock mailcow Dovecot image
     # (Alpine) has none, so it needs an image change on the mailcow host.
@@ -58,6 +61,9 @@ TRANSPORTS = {
                         " {SOURCE_SSH_USER}@{SOURCE_HOST} doveadm dsync-server -u {ACCOUNT}",
         "dsync_sync_one_way": "doveadm sync -1 -R -u {ACCOUNT} ssh " + SSH_OPTS +
                               " {SOURCE_SSH_USER}@{SOURCE_HOST} doveadm dsync-server -u {ACCOUNT}",
+        # Cutover rollback from inside the target Dovecot: one-way from mailcow (local) to the source.
+        "dsync_reverse_one_way": "doveadm sync -1 -u {ACCOUNT} ssh " + SSH_OPTS +
+                                 " {SOURCE_SSH_USER}@{SOURCE_HOST} doveadm dsync-server -u {ACCOUNT}",
     },
     # Fallback: consistent read-only copy of source Maildirs staged where the target Dovecot can read.
     "staged-maildir": {
@@ -92,6 +98,21 @@ PROFILE_GUARDS = {
 # 48866190809). Pull (ssh-dsync) and every other profile stay selectable with --transport.
 DEFAULT_TRANSPORT = "ssh-dsync-push"
 READY = {"proposed", "exists_skip", "needs_verification"}
+ROLLBACK_GUARDS = [
+    "only after an owner-approved rollback decision; MX and clients point back to the source first",
+    "stop new deliveries to mailcow (or keep syncing until they end); run per account, then verify on the source",
+    "one-way from mailcow into the source: mailcow is not modified; source-only changes since cutover are kept",
+]
+
+
+def rollback_phase(profile):
+    """Reverse one-way sync for a cutover rollback, or None when the profile has no live SSH path."""
+    transport = PROFILES[profile]["final"] if profile in PROFILES else profile
+    if "dsync_reverse_one_way" not in TRANSPORTS.get(transport, {}):
+        return None
+    return {"phase": "rollback", "method": "dsync_reverse_one_way", "transport": transport,
+            "command_template": TRANSPORTS[transport]["dsync_reverse_one_way"], "template_status": "unverified",
+            "optional": True, "guard": list(ROLLBACK_GUARDS)}
 
 
 def _phase(name, method, profile=DEFAULT_TRANSPORT, **extra):
@@ -182,7 +203,7 @@ def plan_account(user, action, tgt_mailbox, storage, sieve=None, transport=DEFAU
     status = "blocked" if "target_mailbox_not_ready" in reasons else \
         "needs_decision" if reasons else "ready_for_review"
     return {"account": user, "status": status, "reasons": reasons, "warnings": warnings,
-            "sieve": sieve_plan,
+            "sieve": sieve_plan, "rollback": rollback_phase(transport),
             "target": target_state, "target_messages": target_messages, "quota_bytes": quota,
             "source": None if stats is None else {
                 k: stats[k] for k in ("messages", "bytes", "folders", "tmp_files", "has_uidlist")},

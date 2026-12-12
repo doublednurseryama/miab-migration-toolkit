@@ -29,7 +29,19 @@ Acceptance ran on executable revision `915d8fab94b82d7f6b09e5c637b376dbf5b24581`
 - Omitted duplicate branches: `feat/mailcow-lab-run` at `e9b81f1` is an older alternative CI setup, superseded by merged workflows. `feat/receipt-test-determinism` at `313441c` is superseded by the integrated filename-based test fixture. `feat/mailcow-alias-routing-lab` at `2d14038` is superseded by broader P10 alias routing and send-as coverage already on main. These refs and their history remain available.
 - The local `main` is a historical checkout. The candidate was created from the verified remote main, `46c620d`.
 
-Development scope is synthetic. The next authorized action is independent review of the consolidated candidate and its hosted report. Main integration requires separate authorization. Production access and migrations remain outside scope. ActiveSync device synchronization, a strict mailcow-side webmail lock, reverse cutover sync and production rehearsal remain open.
+### Owner priorities 1–6 (PRs #24–#26, integrated on a review branch)
+
+The feature line `feat/provision-executor` → `feat/mailcow-reverse-sync` → `feat/mailcow-sieve-import` (head `e8b4163`) was built on `46c620d` in parallel with the consolidated candidate and is merged with main `e6230ac` on a separate review branch. It adds lab-only write commands guarded to lab host names, with synthetic lab evidence only:
+
+- `provision-apply`: guarded provisioning executor (dry run by default; read-first, write and read-back per action; lock; receipts without secrets). P13 now runs only toolkit commands.
+- Reverse one-way sync templates (push and pull) and an optional per-account rollback phase.
+- `sieve-import`: opt-in per account; never overwrites; keeps the user's own active script.
+- `inbound-smtp-test`: STARTTLS required by default; DATA never sent to relay probes; 4xx deferred; opt-in retry.
+- `nextcloud-auth-plan`: dry-run plan only (paths `user_external_imap`, `oidc`, `unchanged`); not lab-verified.
+
+Not built: Nextcloud data migration and a central identity provider rollout (separate project). Read-only `miabmig discover` on real servers only with explicit approval.
+
+Development scope is synthetic. The next authorized action is independent review of the consolidated candidate and its hosted report. Main integration requires separate authorization. Production access and migrations remain outside scope. ActiveSync device synchronization, a strict mailcow-side webmail lock and production rehearsal remain open; reverse cutover sync has synthetic lab evidence only (see above).
 
 Living Handoff governance was verified at `a841a9eb2cc6bce688d11ef9ec11fc16c8006978`. Continuity uses provisional Git and local records pending recovery and audit of the canonical journal. Session attribution is OpenAI Codex (GPT-6). Configured reasoning effort was unavailable.
 

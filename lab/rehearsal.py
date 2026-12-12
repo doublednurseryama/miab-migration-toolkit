@@ -1,22 +1,23 @@
 """P13 complete automated migration rehearsal and recovery tests against the mailcow lab (synthetic only).
 
-Flow, using the toolkit's own planners and command templates:
+Flow, using only the toolkit's own commands (`miabmig capture`, `plan`, `sync-plan`,
+`provision-apply`, `verify-messages`, `gate-status`, `access-restore`) and its sync
+command templates, as an operator would run them:
   1. a MIAB-layout source (users.sqlite with SHA512-CRYPT hashes, aliases with
      permitted_senders, Maildirs under mail/mailboxes/<domain>/<user> served by
      a private Dovecot 2.3) and a fresh capture of mailcow;
-  2. `plan.build_plan` with a private policy and operator inputs, and
-     `sync_plan.build_sync_plan` with the default transport (ssh-dsync-push);
-  3. a lab harness applies the provisioning plan through the API (the toolkit
-     has no apply step): domain, staged mailboxes (active=2) with preserved
-     hashes sent pre-hashed, aliases, send-as permissions;
+  2. the provisioning plan and the sync plan with the same private policy and
+     operator inputs (default transport ssh-dsync-push);
+  3. `provision-apply`: dry run, execute (staged active=2 mailboxes with
+     preserved hashes, aliases, send-as permissions), idempotent re-run;
+     re-plan is all exists_skip;
   4. the rendered push templates run over real SSH into a forced command on
-     the mailcow host; message-level verification after every sync;
+     the mailcow host; `verify-messages` after every sync;
   5. recovery: an initial copy killed mid-transfer resumes with the
      incremental template; a sync with the transport down fails without
-     changing the target and succeeds once it is back; re-plan after apply is
-     all exists_skip;
+     changing the target and succeeds once it is back;
   6. cutover: activation, mail on both sides, final sync, verification;
-     credential gate: forced change, gate-status, access-restore;
+     credential gate: forced change, `gate-status`, `access-restore`;
      alias delivery and send-as on the migrated domain.
 Everything is random per run and never printed.
 """
@@ -35,19 +36,10 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.parse
-import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-import access_restore  # noqa: E402
-import capture_target  # noqa: E402
-import credential_gate  # noqa: E402
 from lab.dovecot_lab import DovecotLab  # noqa: E402
-import message_verify  # noqa: E402
-import plan as planner  # noqa: E402
-import policy as policy_mod  # noqa: E402
-import sync_plan  # noqa: E402
 
 PHASE = "P13"
 RDOM = "rh.test"
@@ -217,21 +209,45 @@ def run(lab, fetch_fields, host, base_domain):
     src.doveadm("force-resync", "-u", h2, "INBOX")
     check("source_ready", count(src.export(h2)) == big, messages=count(src.export(h2)))
 
+    # Every step below runs the toolkit's own commands (`miabmig ...`), as an operator would.
+    key = work / "api-key"
+    key.write_text(lab.api_key + "\n")
+    os.chmod(key, 0o600)
+    env = dict(os.environ, SSL_CERT_FILE=str(lab.ca))  # the lab's self-signed CA for `capture`
+    base_url = f"https://{host}"
+
+    def cli(*args):
+        r = subprocess.run([sys.executable, str(ROOT / "miabmig.py"), *map(str, args)], capture_output=True,
+                           text=True, env=env, timeout=900, cwd=str(work))
+        try:
+            out = json.loads(r.stdout) if r.stdout.strip() else None
+        except ValueError:
+            out = None
+        return r.returncode, out, lab.redact(r.stderr)[-300:]
+
     def capture(name):
-        cap = work / name
-        capture_target.capture(f"https://{host}", lab.api_key, cap,
-                               opener=lambda req, timeout: urllib.request.urlopen(req, timeout=timeout,
-                                                                                  context=lab.tls()))
-        return cap
+        rc, _, err = cli("capture", "--base-url", base_url, "--api-key-file", key, "--out", work / name)
+        if rc != 0:
+            raise RuntimeError(f"miabmig capture exited {rc}: {err}")
+        return work / name
+
+    def private(path):
+        return json.loads(Path(path).read_text())
 
     # 2. Plans.
     pol_file = work / "policy.json"
     pol_file.write_text(json.dumps({"accounts": {svc: {"class": "service", "rotation_plan_ref": "lab"}}}))
-    pol = policy_mod.load_policy(pol_file)
-    inputs = {"domains": {RDOM: {"maxquota_mib": 1024, "defquota_mib": 256, "quota_mib": 4096,
-                                 "mailboxes": 10, "aliases": 10}}, "sender_acl_remove": []}
+    inputs_file = work / "inputs.json"
+    inputs_file.write_text(json.dumps({"domains": {RDOM: {"maxquota_mib": 1024, "defquota_mib": 256,
+                                                          "quota_mib": 4096, "mailboxes": 10, "aliases": 10}}}))
+    for f in (pol_file, inputs_file):
+        os.chmod(f, 0o600)
     cap0 = capture("cap0")
-    prov = planner.build_plan(db, cap0, domains=[RDOM], policy=pol, inputs=inputs)
+    plan_file = work / "provisioning-plan.json"
+    rc, _, err = cli("plan", "--db", db, "--api-dir", cap0, "--out", plan_file, "--domain", RDOM,
+                     "--policy", pol_file, "--inputs", inputs_file)
+    check("cli_plan", rc == 0, rc=rc, stderr=err)
+    prov = private(plan_file)
     st = {(a["op"], a["object"]): a for a in prov["actions"]}
     check("plan_domain_and_humans_proposed", st[("create_domain", RDOM)]["status"] == "proposed"
           and all(st[("create_mailbox", u)]["status"] == "proposed" for u in (h1, h2))
@@ -240,20 +256,41 @@ def run(lab, fetch_fields, host, base_domain):
     check("plan_humans_gated_and_webmail_locked", all(
         st[("create_mailbox", u)]["params"].get("protocol_gate") and st[("create_mailbox", u)]["params"]["sogo_access"] == 0
         for u in (h1, h2)))
-    sync = sync_plan.build_sync_plan(db, cap0, src.mailboxes, domains=[RDOM], policy=pol, inputs=inputs)
+    sync_file = work / "sync-plan.json"
+    rc, _, err = cli("sync-plan", "--db", db, "--api-dir", cap0, "--mailboxes-root", src.mailboxes, "--out",
+                     sync_file, "--domain", RDOM, "--policy", pol_file, "--inputs", inputs_file)
+    check("cli_sync_plan", rc == 0, rc=rc, stderr=err)
+    sync = private(sync_file)
     items = {i["account"]: i for i in sync["accounts"]}
     check("sync_plan_default_push_and_initial_backup", sync["transport"] == "ssh-dsync-push" and all(
         items[u]["phases"][0]["method"] == "dsync_backup" and items[u]["phases"][0]["transport"] == "ssh-dsync-push"
         for u in users), statuses=sorted({i["status"] for i in items.values()}))
 
-    # 3. Apply.
-    applied = apply_plan(lab, prov, hashes)
-    check("apply_all_actions_succeeded", applied and all(applied.values()),
-          applied=sum(applied.values()), attempted=len(applied))
+    # 3. Apply with the guarded executor (`miabmig provision-apply`), dry run first.
+    apply_args = ["provision-apply", "--plan", plan_file, "--source-db", db, "--base-url", base_url,
+                  "--api-key-file", key, "--ca-file", lab.ca, "--receipt-dir", work / "apply-receipts",
+                  "--accept-needs-verification"]  # svc: reviewed rotation reference
+    rc, out, err = cli(*apply_args)
+    check("cli_provision_apply_dry_run_writes_nothing", rc == 0 and out and set(out["result_counts"]) == {"would_apply"}
+          and lab.api()._call("GET", f"/api/v1/get/domain/{RDOM}") in ({}, []),
+          counts=(out or {}).get("result_counts"), stderr=err)
+    rc, out, err = cli(*apply_args, "--execute")
+    check("cli_provision_apply_executes_verified", rc == 0 and out and out["result_counts"] == {"applied_verified": 7},
+          counts=(out or {}).get("result_counts"), stderr=err)
+    lab.wait_sogo()  # restart_sogo=1 (follow-up reported by the executor)
+    rc, out, err = cli(*apply_args, "--execute")
+    check("cli_provision_apply_rerun_idempotent", rc == 0 and out and out["result_counts"] == {"already_applied": 7},
+          counts=(out or {}).get("result_counts"))
+    receipts = "".join(p.read_text() for p in (work / "apply-receipts").glob("provision-apply-*.json"))
+    check("apply_receipts_without_secrets", receipts and not any(h in receipts for h in hashes.values())
+          and not any(v in receipts for v in pw.values()))
     state, _ = lab.api().mailbox(h1)
     check("staged_mailboxes_login_disabled", state["active"] == "2" and state["force_pw_update"] == "1"
           and state["sogo_access"] == "0")
-    replan = planner.build_plan(db, capture("cap1"), domains=[RDOM], policy=pol, inputs=inputs)
+    replan_file = work / "replan.json"
+    rc, _, _ = cli("plan", "--db", db, "--api-dir", capture("cap1"), "--out", replan_file, "--domain", RDOM,
+                   "--policy", pol_file, "--inputs", inputs_file)
+    replan = private(replan_file)
     rest = {a["status"] for a in replan["actions"]}
     check("replan_after_apply_all_exists_skip", rest == {"exists_skip"}, statuses=sorted(rest))
 
@@ -271,14 +308,14 @@ def run(lab, fetch_fields, host, base_domain):
 
         def compare(account, drop=()):
             t = "".join(line + "\n" for line in target(account).splitlines() if not any(d in line for d in drop))
-            d = Path(tempfile.mkdtemp(prefix="rh-"))
+            d = Path(tempfile.mkdtemp(prefix="rh-", dir=work))
             (d / "s").mkdir()
             (d / "t").mkdir()
-            (d / "s" / "a.tsv").write_text(src.export(account))
-            (d / "t" / "a.tsv").write_text(t)
-            summary = message_verify.compare_dirs(d / "s", d / "t")[0]
+            (d / "s" / f"{account}.tsv").write_text(src.export(account))
+            (d / "t" / f"{account}.tsv").write_text(t)
+            _, summary, _ = cli("verify-messages", "--source-dir", d / "s", "--target-dir", d / "t")
             shutil.rmtree(d, ignore_errors=True)
-            return summary
+            return summary or {"verdict": "verify_messages_failed", "messages_compared": 0}
 
         for u in (h1, svc):
             r = go(u, 0)
@@ -349,6 +386,23 @@ def run(lab, fetch_fields, host, base_domain):
               sm.get(k, 0) for k in ("missing_on_target", "size_mismatch", "flag_mismatch", "message_id_mismatch"))
               and sm["messages_compared"] == 8 and mid.strip("<>") in target(h1),
               rc=r.returncode, uid_changed=sm.get("uid_changed", 0))
+        # Cutover rollback (owner decision in production): mail that reached mailcow after the MX switch and
+        # a flag set on mailcow go back to the source with the plan's reverse template; mailcow is unchanged.
+        lab.dovecot("doveadm", "flags", "add", "-u", h1, "\\Answered", "mailbox", "INBOX", "header",
+                    "Message-ID", mid, check=False)
+        on_mailcow = target(h1)
+        argv = rig.render(items[h1]["rollback"]["command_template"], h1)
+        r = subprocess.run([argv[0], "-c", str(src.conf)] + argv[1:], capture_output=True, timeout=900,
+                           stdin=subprocess.DEVNULL)
+        back = src.export(h1)
+        line = next((x for x in back.splitlines() if mid.strip("<>") in x), "")
+        check("rollback_reverse_sync_brings_post_cutover_mail_back", r.returncode == 0 and bool(line)
+              and "\\Answered" in line, rc=r.returncode)
+        check("rollback_reverse_sync_leaves_mailcow_unchanged", target(h1) == on_mailcow)
+        sm = compare(h1)
+        check("after_rollback_source_and_mailcow_match", sm["messages_compared"] == 9 and not any(
+              sm.get(k, 0) for k in ("missing_on_target", "size_mismatch", "flag_mismatch", "message_id_mismatch")),
+              messages=sm["messages_compared"], uid_changed=sm.get("uid_changed", 0))
         for u in (h2, svc):
             r = go(u, 2)
             sm = compare(u)
@@ -365,22 +419,21 @@ def run(lab, fetch_fields, host, base_domain):
     new = secrets.token_urlsafe(18)
     lab.pw["rehearsal_new"] = new
     check("forced_change_with_preserved_password", lab.ui_change(h1, pw[h1], new))
-    gate_dir = Path(tempfile.mkdtemp(prefix="rh-gate-"))
-    cap = capture("cap-gate")
-    summary, details = credential_gate.evaluate(prov, json.loads((cap / "mailbox_all.json").read_text()),
-                                                changed_after=before_change)
-    by = {d["object"]: d for d in details}
+    gate_file = work / "gate.json"
+    rc, summary, err = cli("gate-status", "--plan", plan_file, "--api-dir", capture("cap-gate"), "--changed-after",
+                           before_change, "--out", gate_file)
+    by = {d["object"]: d for d in private(gate_file)["details"]} if rc == 0 else {}
     check("gate_status_h1_release_candidate_h2_pending", by[h1]["state"] == "release_candidate"
           and by[h2]["state"] == "pending_change" and by[h1]["proposed_action"]["params"].get("sogo_access") == 1,
-          states=summary["state_counts"])
-    result = access_restore.run(lab.api(), [(h1, list(by[h1]["proposed_action"]["params"]))], gate_dir / "r",
-                                execute=True)
-    check("access_restore_h1_verified", result["result_counts"] == {"enabled_verified": 1})
+          states=(summary or {}).get("state_counts"))
+    rc, result, err = cli("access-restore", "--gate-file", gate_file, "--base-url", base_url, "--api-key-file", key,
+                          "--ca-file", lab.ca, "--receipt-dir", work / "restore-receipts", "--execute")
+    check("cli_access_restore_h1_verified", rc == 0 and result and result["result_counts"] == {"enabled_verified": 1},
+          counts=(result or {}).get("result_counts"), stderr=err)
     lab.flush_auth_cache()
     lab.expect(PHASE, "released_new_password_imap_ok", lab.imap, h1, new, "ok")
     lab.expect(PHASE, "released_old_password_refused", lab.imap, h1, pw[h1], "refused")
     lab.expect(PHASE, "h2_still_gated", lab.imap, h2, pw[h2], "refused")
-    shutil.rmtree(gate_dir, ignore_errors=True)
 
     # Aliases on the migrated domain.
     mid = submit(lab, f"ann@{base_domain}", lab.pw["alias"], [f"team@{RDOM}"], "team")
@@ -391,6 +444,178 @@ def run(lab, fetch_fields, host, base_domain):
     except smtplib.SMTPException:
         refused = True
     check("send_as_alias_with_permitted_senders_refused_for_destination", refused)
+
+    # Optional Sieve import (`miabmig sieve-import`, opt-in per account) from the MIAB mail/sieve layout.
+    sieve_root = srcroot / "mail" / "sieve"
+    sdir = sieve_root / RDOM / "h1"
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "rules.sieve").write_text('require ["fileinto", "mailbox"];\n'
+                                      'if header :contains "subject" "lab-filter" { fileinto :create "Lab-Filtered"; }\n')
+    (sdir / "vacation.sieve").write_text('require "vacation";\nvacation :days 1 "Away (synthetic)";\n')
+    os.symlink(sdir / "rules.sieve", sieve_root / RDOM / "h1.sieve")
+    sargs = ["sieve-import", "--sieve-root", sieve_root, "--mailcow-dir", lab.mc, "--account", h1,
+             "--receipt-dir", work / "sieve-receipts"]
+
+    def sieve_list():
+        out = lab.dovecot("doveadm", "sieve", "list", "-u", h1, check=False).stdout
+        return [line.split() for line in out.splitlines() if line.strip()]
+
+    rc, out, err = cli(*sargs)
+    check("cli_sieve_import_dry_run_writes_nothing", rc == 0 and out and out["result_counts"] == {"ok": 1}
+          and not any(x[:1] == ["rules"] for x in sieve_list()), rc=rc, stderr=err)
+    rc, out, err = cli(*sargs, "--execute")
+    listed = sieve_list()
+    receipts = sorted((work / "sieve-receipts").glob("sieve-import-*.json"))
+    exec_entry = (json.loads(receipts[-1].read_text()).get("accounts") or [{}])[0] if receipts else {}
+    check("cli_sieve_import_executes", rc == 0 and out and out["result_counts"] == {"ok": 1}
+          and ["rules", "ACTIVE"] in [x[:2] for x in listed] and ["vacation"] in [x[:1] for x in listed],
+          rc=rc, listed=len(listed), stderr=err, result=exec_entry.get("result"), active=exec_entry.get("active"),
+          error=exec_entry.get("error"), scripts=exec_entry.get("scripts"),
+          raw_get_edges=[(x[:20], x[-12:]) for x in [lab.dovecot("doveadm", "sieve", "get", "-u", h1, "rules",
+                                                                   check=False).stdout]])  # synthetic script
+    rc, out, _ = cli(*sargs, "--execute")
+    receipts = sorted((work / "sieve-receipts").glob("sieve-import-*.json"))
+    last = json.loads(receipts[-1].read_text()) if receipts else {}
+    entry = (last.get("accounts") or [{}])[0]
+    check("cli_sieve_import_rerun_idempotent", rc == 0 and entry.get("active") == "already_active"
+          and all(x["result"] == "already_imported" for x in entry.get("scripts", [{"result": "x"}])))
+    check("sieve_receipts_without_script_content", bool(receipts) and not any(
+        "fileinto :create" in r.read_text() for r in receipts))
+    mid = submit(lab, f"ann@{base_domain}", lab.pw["alias"], [h1], "lab-filter")
+    end, folder = time.time() + 90, None
+    while time.time() < end and folder is None:
+        for line in lab.dovecot("doveadm", "-f", "tab", "fetch", "-u", h1, "mailbox hdr.message-id", "all",
+                                check=False).stdout.splitlines():
+            if mid.strip("<>") in line:
+                folder = line.split("\t")[0]
+        if folder is None:
+            time.sleep(3)
+    check("imported_sieve_rule_files_delivery", folder == "Lab-Filtered", folder=folder)
+
+    # External inbound SMTP (`miabmig inbound-smtp-test`). Postfix's observed client address is recorded for
+    # every probe, because mailcow trusts its own Docker subnet (mynetworks_style = subnet).
+    inbound = work / "inbound"
+    inbound.mkdir(mode=0o700, exist_ok=True)
+    primary = subprocess.run(["ip", "-4", "route", "get", "192.0.2.1"], capture_output=True, text=True).stdout
+    primary = primary.split(" src ")[1].split()[0]
+    args = ["inbound-smtp-test", "--host", host, "--recipient", h2, "--recipient", f"team@{RDOM}",
+            "--expect-reject", f"nobody@{RDOM}", "--relay-probe", "probe@elsewhere.invalid",
+            # An outside MTA's domain with DNS (lab records below): .invalid gets 450 at every RCPT
+            # (reject_unknown_sender_domain, run 48891755720); a domain mailcow serves is refused unauthenticated
+            # (554 5.7.1, run 48894038117).
+            "--mail-from", "probe@probe-sender.test", "--helo", "probe-sender.test"]
+
+    def observed(since):
+        logs = lab.sh("docker", "compose", "logs", "--no-color", "--since", str(int(since) - 5), "postfix-mailcow",
+                      check=False).stdout
+        return sorted({ln.split("CONNECT from [")[1].split("]")[0] for ln in logs.splitlines()
+                       if "CONNECT from [" in ln})
+
+    def result(name):
+        f = inbound / name
+        return json.loads(f.read_text()) if f.exists() else {}
+
+    # (a) Through Docker's proxy (a container on another bridge): postfix sees mailcow's gateway and trusts it.
+    since = time.time()
+    subprocess.run(["docker", "run", "--rm", "--add-host", f"{host}:{primary}", "-v", f"{ROOT}:/t:ro",
+                    "-v", f"{inbound}:/w", "python:3.12-alpine", "python", "-B", "/t/miabmig.py", *args,
+                    "--out", "/w/proxied.json"], capture_output=True, text=True, timeout=600)
+    proxied = {d["kind"]: d.get("result") for d in result("proxied.json").get("details", [])}
+    clients = observed(since)
+    check("known_finding_proxied_source_is_trusted_and_relays", clients == ["172.22.1.1"]
+          and proxied.get("relay_probe") == "open_relay", clients=clients, relay=proxied.get("relay_probe"))
+
+    # (b) A real external client: a network namespace routed through the host (DNAT keeps its address).
+    ns, ext, gw = "rhext", "198.51.100.2", "198.51.100.1"
+    setup = [["ip", "netns", "add", ns], ["ip", "link", "add", "rhext0", "type", "veth", "peer", "name", "rhext1"],
+             ["ip", "link", "set", "rhext1", "netns", ns], ["ip", "addr", "add", f"{gw}/30", "dev", "rhext0"],
+             ["ip", "link", "set", "rhext0", "up"], ["ip", "-n", ns, "addr", "add", f"{ext}/30", "dev", "rhext1"],
+             ["ip", "-n", ns, "link", "set", "rhext1", "up"], ["ip", "-n", ns, "link", "set", "lo", "up"],
+             ["ip", "-n", ns, "route", "add", "default", "via", gw]]
+    # Run 48892978457: postscreen refused the documentation-range client via zen.spamhaus.org (mailcow enables the
+    # open Spamhaus lists when its ASN check passes). Lab only: mailcow's operator-editable dns_blocklists.cf with
+    # comments only disables postscreen DNSBL for this probe; the original file is restored afterwards.
+    dnsbl = lab.mc / "data" / "conf" / "postfix" / "dns_blocklists.cf"
+    dnsbl_saved = dnsbl.read_text() if dnsbl.exists() else None
+
+    def restart_postfix():
+        lab.sh("docker", "compose", "restart", "postfix-mailcow")
+        end = time.time() + 180
+        while time.time() < end:
+            try:
+                with smtplib.SMTP("127.0.0.1", 25, timeout=15) as c:
+                    if c.noop()[0] == 250:
+                        return True
+            except (smtplib.SMTPException, OSError):
+                time.sleep(3)
+        return False
+
+    dnsbl.write_text("# Lab: postscreen DNSBL disabled for the synthetic external client.\n")
+    # Lab only: DNS for the synthetic outside MTA (A, MX, PTR) in mailcow's editable unbound.conf; restored after.
+    unbound = lab.mc / "data" / "conf" / "unbound" / "unbound.conf"
+    unbound_saved = unbound.read_text()
+    unbound.write_text(unbound_saved.rstrip("\n") + "\n\nserver:\n"
+                       '  local-zone: "probe-sender.test." static\n'
+                       f'  local-data: "probe-sender.test. A {ext}"\n'
+                       '  local-data: "probe-sender.test. MX 10 probe-sender.test."\n'
+                       '  local-zone: "100.51.198.in-addr.arpa." static\n'
+                       f'  local-data: "{".".join(reversed(ext.split(".")))}.in-addr.arpa. PTR probe-sender.test."\n')
+    lab.sh("docker", "compose", "restart", "unbound-mailcow")
+    check("lab_postfix_restarted_without_dnsbl", restart_postfix())
+    Path(f"/etc/netns/{ns}").mkdir(parents=True, exist_ok=True)
+    Path(f"/etc/netns/{ns}/hosts").write_text(f"127.0.0.1 localhost\n{primary} {host}\n")
+    try:
+        for cmd in setup:
+            subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+        time.sleep(6)  # keep the proxied probe's log lines out of this window
+        since = time.time()
+        # Content-filter view of a probe-like message from this client (symbols and score only; synthetic).
+        sample = (f"From: probe@probe-sender.test\r\nTo: {h2}\r\nSubject: inbound delivery probe sample\r\n"
+                  f"Message-ID: <inbound-probe-sample@probe-sender.test>\r\nDate: {email.utils.formatdate()}\r\n"
+                  "\r\nSynthetic inbound delivery probe from the migration toolkit.\r\n")
+        sc = lab.sh("docker", "compose", "exec", "-T", "rspamd-mailcow", "rspamc", "-j", "--ip", ext, "--helo",
+                    "probe-sender.test", "--from", "probe@probe-sender.test", "--rcpt", h2, "symbols",
+                    input_text=sample, check=False)
+        try:
+            scan = json.loads(sc.stdout)
+            check("info_rspamd_view_of_probe", True, score=scan.get("score"), action=scan.get("action"),
+                  symbols=sorted(scan.get("symbols", {}))[:40])
+        except ValueError:
+            check("info_rspamd_view_of_probe", True, unparsed=sc.stdout[-300:])
+        since = time.time()
+        r = subprocess.run(["ip", "netns", "exec", ns, sys.executable, "-B", str(ROOT / "miabmig.py"), *args,
+                            "--retry-deferred", "1", "--retry-wait", "330",
+                            "--out", str(inbound / "external.json")], capture_output=True, text=True, timeout=1500)
+        clients = observed(since)
+    finally:
+        subprocess.run(["ip", "netns", "del", ns], capture_output=True)
+        subprocess.run(["ip", "link", "del", "rhext0"], capture_output=True)
+        shutil.rmtree(f"/etc/netns/{ns}", ignore_errors=True)
+        unbound.write_text(unbound_saved)
+        lab.sh("docker", "compose", "restart", "unbound-mailcow", check=False)
+        if dnsbl_saved is None:
+            dnsbl.unlink(missing_ok=True)
+        else:
+            dnsbl.write_text(dnsbl_saved)
+        restored = restart_postfix()
+    check("lab_postfix_dnsbl_and_unbound_config_restored", restored and unbound.read_text() == unbound_saved
+          and (dnsbl.read_text() if dnsbl.exists() else None) == dnsbl_saved)
+    res = result("external.json")
+    sm = res.get("summary", {})
+    check("inbound_client_address_is_external", clients == [ext], clients=clients)
+    check("cli_inbound_smtp_as_expected_from_outside", r.returncode == 0 and sm.get("verdict") == "inbound_as_expected",
+          rc=r.returncode, tls=sm.get("tls"), accepted=sm.get("recipients_accepted"),
+          unknown_rejected=sm.get("unknown_rejected"), relay_refused=sm.get("relay_refused"),
+          deferred=sm.get("deferred"), retried=sm.get("retried"), stderr=lab.redact(r.stderr)[-300:])
+    codes = {d["kind"]: d.get("code") for d in res.get("details", [])}
+    replies = [(d["kind"], d.get("code"), d.get("reply")) for d in res.get("details", [])]
+    check("inbound_unknown_user_5xx_and_relay_refused", isinstance(codes.get("expect_reject"), int)
+          and 500 <= codes["expect_reject"] < 600 and isinstance(codes.get("relay_probe"), int)
+          and not 200 <= codes["relay_probe"] < 300, codes=codes, replies=replies)
+    ids = {d["address"]: d.get("message_id") for d in res.get("details", []) if d["kind"] == "recipient"}
+    check("inbound_mail_delivered_into_mailboxes", bool(ids.get(h2)) and wait_for(lab, h2, ids[h2])
+          and bool(ids.get(f"team@{RDOM}")) and wait_for(lab, h1, ids[f"team@{RDOM}"])
+          and wait_for(lab, h2, ids[f"team@{RDOM}"]))
     shutil.rmtree(srcroot, ignore_errors=True)
 
 
@@ -438,39 +663,3 @@ def wait_for(lab, user, mid, timeout=90):
             return True
         time.sleep(3)
     return False
-
-
-def apply_plan(lab, prov, hashes):
-    """Lab harness for the provisioning plan (not a toolkit apply step)."""
-    applied = {}
-    for a in prov["actions"]:
-        if a["status"] not in ("proposed", "needs_verification"):
-            continue
-        prm = dict(a["params"])
-        if a["op"] == "create_domain":
-            r = lab.post("/api/v1/add/domain", {k: str(v) for k, v in prm.items()})
-            lab.wait_sogo()
-        elif a["op"] == "create_mailbox":
-            cred = prm.get("credential")
-            if cred == "preserve_source_hash":
-                secret = hashes[a["object"]]  # pre-hashed API password, stored verbatim (lab P8)
-            else:
-                secret = secrets.token_urlsafe(24)  # never stored; rotation is coordinated separately
-            body = {"local_part": prm["local_part"], "domain": prm["domain"], "name": prm["local_part"],
-                    "quota": str(prm["quota"]), "active": str(prm["active"]), "password": secret,
-                    "password2": secret, "force_pw_update": str(prm["force_pw_update"])}
-            body.update({k: str(prm[k]) for k in policy_mod.RELEASE_FLAGS if k in prm})
-            r = lab.post("/api/v1/add/mailbox", body)
-        elif a["op"] == "create_alias":
-            r = lab.post("/api/v1/add/alias", {k: str(v) for k, v in prm.items()})
-        elif a["op"] == "create_alias_domain":
-            r = lab.post("/api/v1/add/alias-domain", {k: str(v) for k, v in prm.items()})
-        elif a["op"] == "edit_mailbox_sender_acl":
-            cur = lab.api()._call("GET", f"/api/v1/get/mailbox/{urllib.parse.quote(prm['mailbox'])}")
-            acl = sorted(set(cur.get("sender_acl") or []) | {prm["add_sender_acl"]})
-            r = lab.post("/api/v1/edit/mailbox", {"items": [prm["mailbox"]], "attr": {"sender_acl": acl}})
-        else:
-            continue
-        entries = r if isinstance(r, list) else [r]
-        applied[(a["op"], a["object"])] = all(isinstance(e, dict) and e.get("type") == "success" for e in entries)
-    return applied
