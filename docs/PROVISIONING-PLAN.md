@@ -23,7 +23,7 @@ Turn a source snapshot (MIAB `users.sqlite`) and a target snapshot (saved mailco
 1. `create_domain` → `add/domain` (maxquota/defquota/quota in MiB, non-zero; limits are operator input, never guessed).
 2. `create_alias_domain` → `add/alias-domain` (needs the target domain).
 3. `create_mailbox` → `add/mailbox` (needs its domain).
-4. `create_alias` → `add/alias` (needs its domain and any planned destination mailboxes).
+4. `create_alias` → `add/alias` (needs its domain, any planned destination mailboxes and destination aliases, in dependency order). Alias cycles or omitted alias dependencies require a decision.
 5. `edit_mailbox_sender_acl` → follow-up edit of a permitted sender's mailbox (needs the alias and the mailbox).
    **Apply as read, union, write.** mailcow's `edit/mailbox` `sender_acl` replaces the mailbox's whole explicit list (source-read @ 4721f2e), so writing only the new alias would delete existing send-as permissions. Lab P10 verifies the union (an unrelated entry is kept; applying twice adds the alias once). mailcow also silently drops entries that are not an existing alias, mailbox or mailcow domain.
    **Send-as inventory and drift review.** `get/mailbox/all` carries each mailbox's explicit `sender_acl` (mailcow @ 4721f2e), and `target_inventory` reads it (`sender_acl_entries` in the summary; `None` when the field is absent). The planner:
@@ -52,7 +52,7 @@ Plan-level blockers come from the compatibility checks (for example, destination
 
 ## Mappings and assumptions (to verify in an isolated lab)
 
-- Quota: MIAB `0` = unlimited → mailcow `0` (needs the `unlimited_quota` ACL; a target domain with a mailbox limit makes this `needs_decision`). `M`/`G` → MiB. Bare digits are bytes in Dovecot → rounded up to 1 MiB and flagged.
+- Quota: MIAB `0` = unlimited → mailcow `0` (needs the `unlimited_quota` ACL; a target domain with a mailbox limit makes this `needs_decision` unless explicitly approved below). `M`/`G` → MiB. Bare digits are bytes in Dovecot → rounded up to 1 MiB and flagged.
 - Domain alias `@a → @b` → mailcow alias domain `a → b` (same local part). Multi-target domain aliases have no equivalent.
 - Catch-all `@domain → x` → mailcow alias `@domain` with `goto x`.
 - Permitted senders: empty → `sender_allowed=1` (destinations may send as the alias, the MIAB default); a list → `sender_allowed=0` plus sender-ACL edits for listed mailboxes.
@@ -105,3 +105,63 @@ Plan-level blockers come from the compatibility checks (for example, destination
 **Send-as permissions:** written as read, union, write; approved removals as read, remove, write.
 
 **Run safety:** an exclusive lock; private receipts without secrets. The default is a dry run, and `--execute` writes. Lab-verified in P13 (rehearsal).
+
+## Explicit owner approvals for quota and address routes (review candidate)
+
+The existing conservative defaults remain. Extend the **private** operator inputs JSON
+with the following optional keys. For example (all names synthetic):
+
+```json
+{
+  "domains": {
+    "example.invalid": {
+      "maxquota_mib": 512, "defquota_mib": 256, "quota_mib": 2048,
+      "mailboxes": 10, "aliases": 20
+    }
+  },
+  "allow_unlimited_quota": ["example.invalid"],
+  "alias_routes": [
+    {
+      "source_kind": "configured",
+      "source": "team@example.invalid",
+      "expected_destinations": ["typo@other.invalid"],
+      "destinations": ["user@example.invalid"]
+    },
+    {
+      "source_kind": "automatic",
+      "source": "postmaster@example.invalid",
+      "expected_destinations": ["team@example.invalid"],
+      "destinations": ["team@example.invalid"]
+    }
+  ]
+}
+```
+
+- mailcow's pinned source (4721f2e, `data/web/inc/functions.mailbox.inc.php`,
+  add/mailbox) explicitly rejects quota 0 without the unlimited-quota ACL,
+  compares the requested numeric quota against the positive domain mailbox
+  maximum and the sum of allocated mailbox quotas against the domain quota.
+  An approved domain allows a source zero quota through that *planner* check.
+  Positive finite quotas still must fit. The domain allocation limit is not
+  a physical disk usage cap for unlimited users. ACL checks and target readback
+  are not bypassed by an approval.
+- Each alias approval binds to exactly one configured or automatic row in the
+  source snapshot, including its expected destination set. Stale, duplicate,
+  overlapping or unbound approvals fail closed. Configured corrections are
+  applied in memory only, preserving the original permitted-senders setting.
+  Automatic aliases are not imported wholesale: approve individual ordinary
+  addresses; newly imported automatic routes with no explicit permitted
+  senders are delivery-only (`sender_allowed=0`). Unicode domain alias
+  handling is unchanged. Route dependencies are ordered and cycles blocked;
+  when selecting a subset, include all required alias destinations.
+- The private plan records these decisions; summaries remain aggregate-only.
+  Keep input files, plans, and snapshots out of public repositories.
+- To preserve lab-verified human hashes without mandatory rotation, use a
+  private policy with `classes.human.force_pw_update: false`. The mailbox
+  remains staged with `active=2` and webmail locked by default. The cutover
+  and explicit `gate-status --release-webmail-only` flow are separate from
+  provisioning. Unsupported schemes do not become silently resettable.
+- This candidate adds offline and mock-API tests and an isolated mailcow
+  rehearsal probe. Until that rehearsal passes at this revision, actual
+  quota/forwarding/login acceptance remains unverified. Production apply is
+  not authorized by these changes.

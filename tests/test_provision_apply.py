@@ -11,6 +11,7 @@ from unittest import mock
 import compat
 import miabmig
 from plan import build_plan
+from policy import load_policy
 import provision_apply as pa
 import synthetic
 
@@ -125,6 +126,39 @@ class ProvisionApplyTests(unittest.TestCase):
         for secret in (H, temp.read_text().strip(), "synthsalt"):
             self.assertNotIn(secret, text)
         self.assertEqual(stat.S_IMODE(next((self.dir / "r").glob("provision-apply-*")).stat().st_mode), 0o600)
+
+    def test_opt_in_unlimited_and_approved_aliases_no_forced_change(self):
+        user = f"h1@{DOM}"
+        auto = f"abuse@{DOM}"
+        landing = f"route@{DOM}"
+        source = synthetic.make_miab(self.dir / "approved.sqlite",
+                                     users=[(user, H, "", "0")],
+                                     aliases=[(landing, "wrong@other.invalid", None)],
+                                     auto=[(auto, landing, None)], mfa=[])
+        os.chmod(source, 0o600)
+        inputs = copy.deepcopy(INPUTS)
+        inputs.update({"allow_unlimited_quota": [DOM], "alias_routes": [
+            {"source_kind": "configured", "source": landing,
+             "expected_destinations": ["wrong@other.invalid"], "destinations": [user]},
+            {"source_kind": "automatic", "source": auto,
+             "expected_destinations": [landing], "destinations": [landing]}]})
+        policy = load_policy()
+        policy["classes"]["human"]["force_pw_update"] = False
+        plan = build_plan(source, self.dir / "api", inputs=inputs, policy=policy)
+        self.assertTrue(plan["readiness"]["ready"], plan["readiness"])
+        result = pa.run(self.target, plan, source, self.dir / "approved-receipts", execute=True)
+        self.assertEqual(result["result_counts"], {"applied_verified": 4})
+        mailbox = self.api.mailboxes[user]
+        self.assertEqual((mailbox["quota"], mailbox["active"], mailbox["password"]), ("0", "2", H))
+        self.assertEqual(mailbox["attributes"]["force_pw_update"], "0")
+        self.assertEqual(mailbox["attributes"]["sogo_access"], "0")
+        self.assertEqual(self.api.aliases[auto]["goto"], landing)
+        self.assertEqual(self.api.aliases[auto]["sender_allowed"], "0")
+        self.assertEqual(self.api.aliases[landing]["goto"], user)
+        self.assertEqual([p["address"] for path, p in self.api.posts if path.endswith("/alias")],
+                         [landing, auto])
+        again = pa.run(self.target, plan, source, self.dir / "approved-receipts", execute=True)
+        self.assertEqual(again["result_counts"], {"already_applied": 4})
 
     def test_existing_permissions_are_kept(self):
         self.run_apply()

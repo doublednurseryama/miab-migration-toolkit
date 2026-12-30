@@ -1,3 +1,32 @@
+# Review candidate — explicit quota and alias-route approvals
+
+Base: verified GitHub main `44c95e69c1794d8a050b391f7668667fd4d06666`.
+Scope: synthetic development only; main and production remain unchanged.
+The planner now accepts explicit, private unlimited-quota approval per domain
+and snapshot-bound configured/automatic alias route approvals. Alias chains
+are ordered, cycles and ambiguous routes fail closed, and the previous
+conservative defaults are preserved. No execution guard has been relaxed.
+The no-forced-password-change policy is exercised without enabling staged
+login or webmail. See [PROVISIONING-PLAN.md](PROVISIONING-PLAN.md).
+
+A new isolated P13 follow-up probe exercises positive domain limits with an
+unlimited mailbox, a corrected alias and cross-domain automatic route,
+idempotency, staged login refusal and original-password IMAP/SMTP/webmail
+after explicit activation/release. Hosted mailcow evidence is **pending**.
+Local Python regression: 228 tests, 215 passed, 13 opt-in skips, zero failures.
+Local baseline initially hit an inherited Docker proxy environment guard;
+the regression command unsets only those two environment variables for the
+test subprocess, not the guard. The actual lab needs Docker and is not
+available in this execution environment. Reconcile provisional Git
+checkpoint with the canonical private journal later; LH CLI not available.
+Session attribution: ChatGPT GPT-6.2, configured reasoning effort unavailable.
+
+Next authorized action: verify hosted synthetic and mailcow checks for the
+exact review commit, then review evidence before proposing any production
+plan regeneration or promotion.
+
+---
+
 # Current status — consolidated acceptance candidate
 
 Integration base is GitHub main at `46c620d678278e86f4e8968c015eb7451d9f4a48`, including PRs #16–#23 and their original implementation commits. Main's exact synthetic CI run 48886754851 succeeded. The prior hosted P13 rehearsal ran 196/196 at `fb01f8372268ec84d84266899b033f4844a2a751`. Historical synthetic mailcow runs covered guarded hash import (45/45) and rollback, cache behavior, hash rewrite and interruption (70/70). See [MAILCOW-LAB.md](MAILCOW-LAB.md).

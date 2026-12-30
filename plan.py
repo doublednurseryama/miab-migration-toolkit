@@ -20,6 +20,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import sqlite3
 import sys
@@ -55,8 +56,9 @@ class InputError(ValueError):
 
 def load_inputs(path=None):
     """Private operator inputs: {"domains": {name: {maxquota_mib, defquota_mib, quota_mib, mailboxes, aliases}},
-    "sender_acl_remove": [{"mailbox": ..., "entry": ...}]}. The optional removal list is the explicit
-    owner approval to remove a target send-as permission; without it existing permissions are kept."""
+    "sender_acl_remove": [{"mailbox": ..., "entry": ...}], "allow_unlimited_quota": [domain],
+    "alias_routes": [snapshot-bound route decisions]}. Optional lists are explicit owner approvals.
+    Without them, preserve existing permissions, quota guards and configured-only alias behavior."""
     if path is None:
         return {"domains": {}, "sender_acl_remove": []}
     data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -77,8 +79,10 @@ def load_inputs(path=None):
             isinstance(r, dict) and set(r) == {"mailbox", "entry"}
             and all(isinstance(v, str) and v.strip() for v in r.values()) for r in removals):
         raise InputError("sender_acl_remove must be a list of {mailbox, entry}")
+    approvals = _route_inputs(data)
     return {"domains": clean,
-            "sender_acl_remove": [{k: v.strip().lower() for k, v in r.items()} for r in removals]}
+            "sender_acl_remove": [{k: v.strip().lower() for k, v in r.items()} for r in removals],
+            **approvals}
 
 
 def _worse(a, b):
@@ -105,6 +109,90 @@ def _dests(destination):
     return [d.strip().lower() for d in (destination or "").split(",") if d.strip()]
 
 
+def _route_inputs(data):
+    """Validate explicit owner decisions; no source identity is included in errors."""
+    domains = data.get("allow_unlimited_quota", [])
+    if not isinstance(domains, list) or not all(
+            isinstance(d, str) and re.fullmatch(r"[a-zA-Z0-9.-]+", d) for d in domains):
+        raise InputError("allow_unlimited_quota must be a list of domain names")
+    domains = [d.lower() for d in domains]
+    if len(set(domains)) != len(domains):
+        raise InputError("duplicate unlimited quota approval")
+    routes = data.get("alias_routes", [])
+    if not isinstance(routes, list):
+        raise InputError("alias_routes must be a list")
+    clean, seen = [], set()
+
+    def address(value):
+        if not isinstance(value, str) or not re.fullmatch(r"[^\s@,]+@[^\s@,]+", value):
+            raise InputError("alias routes require ordinary email addresses")
+        return value.lower()
+
+    def addresses(values):
+        if not isinstance(values, list) or not values:
+            raise InputError("alias route destinations must be nonempty lists")
+        result = [address(v) for v in values]
+        if len(set(result)) != len(result):
+            raise InputError("duplicate alias route destination")
+        return result
+
+    for r in routes:
+        if (not isinstance(r, dict) or set(r) !=
+                {"source_kind", "source", "expected_destinations", "destinations"}
+                or r["source_kind"] not in ("configured", "automatic")):
+            raise InputError("invalid alias route approval")
+        source = address(r["source"])
+        if source in seen:
+            raise InputError("duplicate alias route approval")
+        seen.add(source)
+        clean.append({"source_kind": r["source_kind"], "source": source,
+                      "expected_destinations": addresses(r["expected_destinations"]),
+                      "destinations": addresses(r["destinations"])})
+    return {"allow_unlimited_quota": domains, "alias_routes": clean}
+
+
+def _approved_source(src, approvals):
+    """Apply approved snapshot-bound overrides to a copy, never the source DB."""
+    configured = list(src["aliases"])
+    automatic = list(src["auto_aliases"])
+    auto_sources = set()
+    for route in approvals["alias_routes"]:
+        source = route["source"]
+        rows = configured if route["source_kind"] == "configured" else automatic
+        matches = [(i, row) for i, row in enumerate(rows)
+                   if (row[0] or "").strip().lower() == source]
+        if len(matches) != 1:
+            raise InputError("alias approval must identify exactly one snapshot row")
+        i, row = matches[0]
+        if set(_dests(row[1])) != set(route["expected_destinations"]):
+            raise InputError("alias approval does not match snapshot destinations")
+        replacement = (source, ",".join(route["destinations"]), row[2])
+        if route["source_kind"] == "configured":
+            configured[i] = replacement
+        else:
+            if any((r[0] or "").strip().lower() == source for r in configured):
+                raise InputError("automatic route overlaps a configured alias")
+            configured.append(replacement)
+            auto_sources.add(source)
+    return dict(src, aliases=configured), auto_sources
+
+
+def _ordered_aliases(rows):
+    """Destinations before forwarding aliases; unresolved cycles fail closed."""
+    pending = {row[0]: row for row in rows}
+    if len(pending) != len(rows):
+        raise InputError("duplicate normalized alias sources")
+    while pending:
+        ready = sorted(s for s, (_, dests, _) in pending.items()
+                       if not any(d in pending for d in dests))
+        if not ready:
+            for s in sorted(pending):
+                yield pending[s], True
+            return
+        for s in ready:
+            yield pending.pop(s), False
+
+
 def _senders(value):
     if value is None:
         return None
@@ -125,9 +213,12 @@ def _quota_mib(cls, size):
 
 class Planner:
     def __init__(self, src, tgt, domains=None, accounts=None, policy=None, inputs=None):
-        self.src, self.tgt = src, tgt
+        approvals = _route_inputs(inputs or {})
+        self.src, self.automatic_routes = _approved_source(src, approvals)
+        self.tgt = tgt
         self.policy = policy or load_policy()
         self.inputs = dict({"domains": {}, "sender_acl_remove": []}, **(inputs or {}))
+        self.inputs.update(approvals)
         self.sender_acl_review = []
         self.actions, self.index = [], {}
         self.domains_filter = {d.lower() for d in domains or []}
@@ -299,7 +390,8 @@ class Planner:
             quota_state = ("proposed", None)
             if mib is None:
                 quota_state = ("needs_decision", issue)
-            elif limit and (mib == 0 or mib * MIB > limit):
+            elif limit and ((mib == 0 and dom not in self.inputs["allow_unlimited_quota"])
+                            or mib * MIB > limit):
                 quota_state = ("needs_decision", "quota_exceeds_target_domain_limit")
             elif issue:
                 quota_state = ("needs_decision", issue)
@@ -313,23 +405,48 @@ class Planner:
                 params["requires_acl"] = "unlimited_quota"
             mailbox_ids[user] = self.add("create_mailbox", user, params, req, status, reason)
 
-        for source, dests, senders in sorted(sel_aliases, key=lambda a: a[0]):
-            if source[1:] in domain_aliases:
-                continue  # handled as an alias domain
+        alias_rows = [a for a in sel_aliases if a[0][1:] not in domain_aliases]
+        selected_aliases = {a[0] for a in alias_rows}
+        source_aliases = {a[0] for a in aliases}
+        alias_ids = {}
+        approved_sources = {r["source"] for r in self.inputs["alias_routes"]}
+        for (source, dests, senders), cyclic in _ordered_aliases(alias_rows):
+            if cyclic:
+                alias_ids[source] = self.add("create_alias", source, status="needs_decision",
+                                             reason="alias_route_cycle_or_dependency_on_cycle")
+                continue
             dom = _domain(source) or source[1:]
             if source.startswith("@") and any(d.startswith("@") for d in dests):
-                self.add("create_alias", source, status="needs_decision",
-                         reason="multi_target_domain_alias_unsupported")
+                alias_ids[source] = self.add("create_alias", source, status="needs_decision",
+                                             reason="multi_target_domain_alias_unsupported")
                 continue
             if not dests:
-                self.add("create_alias", source, status="needs_decision", reason="empty_destination")
+                alias_ids[source] = self.add("create_alias", source, status="needs_decision",
+                                             reason="empty_destination")
                 continue
             reqs = [domain_ids.get(dom)] + [mailbox_ids.get(d) for d in dests]
+            reqs += [alias_ids.get(d) for d in dests]
+            if any(d in source_aliases and d not in selected_aliases for d in dests):
+                alias_ids[source] = self.add("create_alias", source, requires=reqs,
+                                             status="needs_decision", reason="alias_destination_not_selected")
+                continue
+            if source in approved_sources:
+                if any(d in users and d not in mailbox_ids and d not in t_mailboxes for d in dests):
+                    alias_ids[source] = self.add("create_alias", source, requires=reqs,
+                                                 status="needs_decision", reason="mailbox_destination_not_selected")
+                    continue
             existing = t_aliases.get(source)
+            want_sender = 1 if senders is None and source not in self.automatic_routes else 0
+            if source in users or source in t_mailboxes:
+                alias_ids[source] = self.add("create_alias", source, status="needs_decision",
+                                             reason="alias_address_is_a_mailbox")
+                continue
             if existing is not None:
-                want_sender = 1 if senders is None else 0
                 if existing.get("goto") != frozenset(dests):
                     alias_id = self.add("create_alias", source, status="conflict", reason="target_alias_differs")
+                elif existing.get("active") != 1:
+                    alias_id = self.add("create_alias", source, status="conflict",
+                                        reason="target_alias_active_state_differs")
                 elif existing.get("sender_allowed") is None:
                     alias_id = self.add("create_alias", source, status="needs_verification",
                                         reason="target_alias_sender_setting_unknown")
@@ -337,16 +454,14 @@ class Planner:
                     alias_id = self.add("create_alias", source, status="conflict",
                                         reason="target_alias_sender_differs")
                 else:
-                    alias_id = self.add("create_alias", source, status="exists_skip",
+                    alias_id = self.add("create_alias", source, requires=[alias_ids.get(d) for d in dests],
+                                        status="exists_skip",
                                         reason="already_target_alias")
-            elif source in users or source in t_mailboxes:
-                self.add("create_alias", source, status="needs_decision",
-                         reason="alias_address_is_a_mailbox")
-                continue
             else:
                 params = {"address": source, "goto": ",".join(dests), "active": 1,
-                          "sender_allowed": 1 if senders is None else 0}
+                          "sender_allowed": want_sender}
                 alias_id = self.add("create_alias", source, params, reqs)
+            alias_ids[source] = alias_id
             for sender in senders or []:
                 self._sender_acl(sender, source, alias_id, users, t_mailboxes, mailbox_ids)
         self._sender_acl_drift(sel_users, t_mailboxes, sel_aliases)
@@ -419,7 +534,7 @@ def build_plan(db, api_dir, domains=None, accounts=None, now=None, policy=None, 
     src, tgt = source_facts(db), target_facts(api_dir)
     planner = Planner(src, tgt, domains, accounts, policy, inputs)
     actions = planner.build()
-    checks = compare(src, tgt)
+    checks = compare(planner.src, tgt)
     blockers = [c["check"] for c in checks if c["status"] == "blocker"]
     unknown_target = [n for n, s in tgt["endpoint_status"].items() if s != "ok"]
     counts = {}
@@ -438,6 +553,7 @@ def build_plan(db, api_dir, domains=None, accounts=None, now=None, policy=None, 
         "actions": actions,
         "action_counts": counts,
         "sender_acl_review": planner.sender_acl_review,
+        "owner_approvals": {k: planner.inputs[k] for k in ("allow_unlimited_quota", "alias_routes")},
         "notes": [
             "Dry run only: no apply step exists. Review every action.",
             "Passwords: mailcow API takes plaintext only; hash import is a separate unverified step.",

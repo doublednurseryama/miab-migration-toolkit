@@ -618,6 +618,80 @@ def run(lab, fetch_fields, host, base_domain):
           and wait_for(lab, h2, ids[f"team@{RDOM}"]))
     shutil.rmtree(srcroot, ignore_errors=True)
 
+    # Separate synthetic policy probe. The forced-change rehearsal above stays unchanged.
+    # A new domain with positive limits, an unlimited user, corrected configured route,
+    # and a reviewed automatic route from an alias-only domain.
+    dom, routing = "approval.test", "routing.test"
+    account, landing, automatic = f"user@{dom}", f"route@{dom}", f"postmaster@{routing}"
+    password = secrets.token_urlsafe(18)
+    lab.pw["approval_probe"] = password
+    hashed = lab.miab_hash(password)
+    lab.src_hash["approval_probe"] = hashed
+    probe_db = work / "approval.sqlite"
+    with sqlite3.connect(probe_db) as c:
+        c.executescript(MIAB_SCHEMA)
+        c.execute("INSERT INTO users(email,password,quota) VALUES (?,?,?)", (account, hashed, "0"))
+        c.execute("INSERT INTO aliases(source,destination) VALUES (?,?)", (landing, "old@other.invalid"))
+        c.execute("INSERT INTO auto_aliases(source,destination) VALUES (?,?)", (automatic, landing))
+    os.chmod(probe_db, 0o600)
+    limits = {"maxquota_mib": 512, "defquota_mib": 256, "quota_mib": 2048,
+              "mailboxes": 10, "aliases": 20}
+    probe_inputs, probe_policy = work / "approval-inputs.json", work / "approval-policy.json"
+    probe_inputs.write_text(json.dumps({"domains": {dom: limits, routing: limits},
+        "allow_unlimited_quota": [dom], "alias_routes": [
+            {"source_kind": "configured", "source": landing,
+             "expected_destinations": ["old@other.invalid"], "destinations": [account]},
+            {"source_kind": "automatic", "source": automatic,
+             "expected_destinations": [landing], "destinations": [landing]}]}))
+    probe_policy.write_text(json.dumps({"classes": {"human": {"force_pw_update": False}}}))
+    for f in (probe_inputs, probe_policy):
+        os.chmod(f, 0o600)
+    probe_plan = work / "approval-plan.json"
+    rc, _, err = cli("plan", "--db", probe_db, "--api-dir", capture("cap-approval"), "--out", probe_plan,
+                     "--policy", probe_policy, "--inputs", probe_inputs)
+    if not check("approved_routes_unlimited_plan_ready", rc == 0 and probe_plan.exists()
+                 and private(probe_plan)["readiness"]["ready"], rc=rc, stderr=err):
+        return
+    args = ["provision-apply", "--plan", probe_plan, "--source-db", probe_db, "--base-url", base_url,
+            "--api-key-file", key, "--ca-file", lab.ca, "--receipt-dir", work / "approval-receipts"]
+    rc, result, err = cli(*args, "--execute")
+    if not check("approved_routes_unlimited_apply_verified",
+                 rc == 0 and result and result["result_counts"] == {"applied_verified": 5},
+                 rc=rc, counts=(result or {}).get("result_counts"), stderr=err):
+        return
+    lab.wait_sogo()
+    state, _ = lab.api().mailbox(account)
+    mailbox = lab.api()._call("GET", f"/api/v1/get/mailbox/{account}")
+    check("unlimited_no_forced_change_staged", str(mailbox.get("quota")) == "0"
+          and state["active"] == "2" and state["force_pw_update"] == "0" and state["sogo_access"] == "0")
+    lab.flush_auth_cache()
+    lab.expect(PHASE, "approval_staged_login_refused", lab.imap, account, password, "refused")
+    mid = submit(lab, f"ann@{base_domain}", lab.pw["alias"], [automatic], "approved-chain")
+    check("approved_automatic_chain_delivers", wait_for(lab, account, mid))
+    rc, result, _ = cli(*args, "--execute")
+    check("approved_routes_idempotent", rc == 0 and result
+          and result["result_counts"] == {"already_applied": 5})
+    lab.post("/api/v1/edit/mailbox", {"items": [account], "attr": {"active": "1"}})
+    lab.flush_auth_cache()
+    lab.expect(PHASE, "approval_original_password_after_activation", lab.imap, account, password, "ok")
+    lab.expect(PHASE, "approval_original_password_smtp", lab.smtp, account, password, "ok")
+    release = work / "approval-gate.json"
+    rc, result, err = cli("gate-status", "--plan", probe_plan, "--api-dir", capture("cap-approval-release"),
+                          "--changed-after", lab.sql_now(), "--release-webmail-only", "--out", release)
+    if not check("approval_explicit_webmail_release_candidate", rc == 0 and result
+                 and result["state_counts"] == {"release_candidate": 1}, rc=rc, stderr=err):
+        return
+    rc, result, err = cli("access-restore", "--gate-file", release, "--base-url", base_url,
+                          "--api-key-file", key, "--ca-file", lab.ca,
+                          "--receipt-dir", work / "approval-release-receipts", "--execute")
+    check("approval_webmail_release_verified", rc == 0 and result
+          and result["result_counts"] == {"enabled_verified": 1}, rc=rc, stderr=err)
+    lab.flush_auth_cache()
+    lab.expect(PHASE, "approval_original_password_webmail", lab.sogo_session, account, password, "ok")
+    state, _ = lab.api().mailbox(account)
+    check("approval_no_forced_password_change_after_release", state["force_pw_update"] == "0"
+          and state["active"] == "1" and state["sogo_access"] == "1")
+
 
 def count(tsv):
     """Messages in a doveadm -f tab export (the first line is the header)."""
