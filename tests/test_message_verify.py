@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 import datetime
 import io
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import sys
 import tempfile
 import unittest
 
-from message_verify import ExportError, compare_dirs, main, parse_export
+from message_verify import ExportError, compare_dirs, compare_account, main, parse_export, parse_scoped, capture_scoped, capture_main, FIXED, SCOPED
 import synthetic
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -80,6 +81,125 @@ class MessageVerifyTests(unittest.TestCase):
                 parse_export(bad)
         (self.tgt / "alpha@one.invalid.tsv").write_text("garbage\n")
         self.assertEqual(compare_dirs(self.src, self.tgt)[0]["accounts_unparseable_export"], 1)
+
+
+class ScopedCaptureTests(unittest.TestCase):
+    account = "alpha@one.invalid"
+    box = "a" * 32
+    # All values synthetic; include a continuation that looks like an entire row.
+    raw = b" <one@synth.invalid>\t(comment)\n<two@synth.invalid>\nINBOX\t42\tg\t5\t\t<fake>\n\xff\n"
+
+    def runner(self, payload=None, drift=False, wrong_identity=False):
+        calls = []
+        def run(args):
+            self.assertEqual(args[:5], ["-f", "tab", "fetch", "-u", self.account])
+            fields = args[5]
+            head = fields.replace(" ", "\t").encode() + b"\n"
+            if args[6:] == ["all"]:
+                self.assertEqual(fields, " ".join(FIXED))
+                calls.append("inventory")
+                size = 2 if drift and len(calls) > 1 else 1
+                return head + f"{self.box}\t1\tg1\t{size}\t\\Seen\n".encode()
+            self.assertEqual(args[6:], ["mailbox-guid", self.box, "uid", "1"])
+            value = b"INBOX" if fields.endswith(" mailbox") else self.raw if payload is None else payload
+            guid = "wrong" if wrong_identity else "g1"
+            return head + f"{self.box}\t1\t{guid}\t".encode() + value + b"\n"
+        return run
+
+    def test_lossless_emitted_bytes(self):
+        for value in (self.raw, b"", b"\t", b"\n", b" <id> "):
+            with self.subTest(value=value):
+                data = capture_scoped(self.runner(value), self.account)
+                self.assertEqual(data["format"], SCOPED)
+                self.assertEqual(data["count"], 1)
+                self.assertEqual(data["records"][0]["message_id_sha256"], hashlib.sha256(value).hexdigest())
+                self.assertEqual(len(parse_scoped(json.dumps(data), self.account)), 1)
+                self.assertNotIn("synth.invalid", json.dumps(data))
+
+    def test_refuse_drift_and_wrong_identity(self):
+        for kwargs in ({"drift": True}, {"wrong_identity": True}):
+            with self.assertRaises(ExportError):
+                capture_scoped(self.runner(**kwargs), self.account)
+
+    def test_capture_cli_private_no_overwrite_and_failure(self):
+        from unittest.mock import patch
+        from subprocess import CompletedProcess
+        from contextlib import redirect_stderr
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / (self.account + ".json")
+            argv = ["--account", self.account, "--out", str(out)]
+            def process(cmd, **kw):
+                self.assertEqual(cmd[0], "doveadm")
+                return CompletedProcess(cmd, 0, self.runner()(cmd[1:]), b"")
+            with patch("message_verify.subprocess.run", side_effect=process), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(capture_main(argv), 0)
+                original = out.read_bytes()
+                self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(capture_main(argv), 1)
+                self.assertEqual(out.read_bytes(), original)
+            out.unlink()
+            with patch("message_verify.subprocess.run", return_value=CompletedProcess([], 1, b"", b"private detail")), redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(capture_main(argv), 1)
+                self.assertNotIn("private detail", err.getvalue())
+                self.assertFalse(out.exists())
+
+    def test_empty_scoped_capture(self):
+        def run(args):
+            self.assertEqual(args[6:], ["all"])
+            return ("\t".join(FIXED) + "\n").encode()
+        data = capture_scoped(run, self.account)
+        self.assertEqual(data["count"], 0)
+        self.assertEqual(parse_scoped(json.dumps(data), self.account), {})
+
+    def test_strict_envelope(self):
+        data = capture_scoped(self.runner(), self.account)
+        for update in ({"count": 2}, {"account": "other@one.invalid"}, {"format": "unknown"}):
+            with self.assertRaises(ExportError):
+                parse_scoped(json.dumps(dict(data, **update)), self.account)
+        with self.assertRaises(ExportError):
+            parse_scoped('{"format":1,"format":2}')
+
+    def test_legacy_tabs_and_multiline(self):
+        row = "INBOX\t1\tg\t1\t\t"
+        a = parse_export(HEADER + row + "<id>\ta\n")
+        b = parse_export(HEADER + row + "<id>\tb\n")
+        self.assertEqual(compare_account(a, b)[0]["message_id_mismatch"], 1)
+        with self.assertRaises(ExportError):
+            parse_export(HEADER + row + "<id>\n<second>\n")
+
+    def test_guid_matching_is_one_to_one(self):
+        def records(*rows):
+            return parse_export(HEADER + "".join(f"{box}\t{uid}\t{guid}\t1\t\t<id>\n" for box, uid, guid in rows))
+        # Exact match must be reserved, regardless of source iteration order.
+        src = records(("B", 2, "g"), ("A", 1, "g"))
+        tgt = records(("A", 1, "g"), ("C", 3, "g"))
+        counts, _ = compare_account(src, tgt)
+        self.assertEqual((counts["matched_messages"], counts["uid_changed"], counts["extra_on_target"]), (2, 1, 0))
+        for a, b in ((src, records(("C", 3, "g"))), (records(("C", 3, "g")), src)):
+            counts, _ = compare_account(a, b)
+            self.assertEqual(counts["matched_messages"], 0)
+            self.assertGreater(counts["ambiguous_guid"], 0)
+            self.assertEqual(counts["missing_on_target"], len(a))
+            self.assertEqual(counts["extra_on_target"], len(b))
+        counts, _ = compare_account(src, src)
+        self.assertEqual(counts["matched_messages"], 2)
+        self.assertEqual(counts["ambiguous_guid"], 0)
+
+    def test_modes_and_duplicate_capture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, tgt = Path(tmp) / "s", Path(tmp) / "t"
+            src.mkdir()
+            tgt.mkdir()
+            data = capture_scoped(self.runner(), self.account)
+            (src / (self.account + ".json")).write_text(json.dumps(data))
+            extra = dict(data["records"][0], uid=2, guid="g2")
+            target = dict(data, records=data["records"] + [extra], count=2)
+            (tgt / (self.account + ".json")).write_text(json.dumps(target))
+            self.assertEqual(compare_dirs(src, tgt)[0]["verdict"], "mismatch")
+            result = compare_dirs(src, tgt, mode="incremental")[0]
+            self.assertEqual((result["verdict"], result["extra_on_target"]), ("source_messages_present", 1))
+            (tgt / (self.account + ".tsv")).write_text(HEADER)
+            self.assertEqual(compare_dirs(src, tgt)[0]["accounts_unparseable_export"], 1)
 
 
 class ForcedCommandTests(unittest.TestCase):

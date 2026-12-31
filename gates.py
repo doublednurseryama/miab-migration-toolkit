@@ -109,7 +109,20 @@ def evaluate(run_dir, decisions=None, verify_details=None, key=None, message_det
         gates.append(_gate("G7_message_level_consistent", None, reason="no message verification details"))
     else:
         summary = json.loads(Path(message_details).read_text(encoding="utf-8")).get("summary", {})
-        gates.append(_gate("G7_message_level_consistent", summary.get("verdict") == "consistent_messages",
+        gates.append(_gate("G7_message_level_consistent", summary.get("verdict") == "consistent_messages"
+                           and summary.get("schema_version") == 2
+                           and summary.get("comparison_mode") == "exact"
+                           and summary.get("capture_formats") == ["doveadm-scoped-v1"]
+                           and type(summary.get("accounts_compared")) is int
+                           and summary["accounts_compared"] > 0
+                           and type(summary.get("messages_compared")) is int
+                           and summary["messages_compared"] >= 0
+                           and summary.get("matched_messages") == summary["messages_compared"]
+                           and all(summary.get(k) == 0 for k in (
+                               "accounts_with_issues", "accounts_missing_export_on_source",
+                               "accounts_missing_export_on_target", "accounts_unparseable_export",
+                               "extra_on_target", "missing_on_target", "size_mismatch", "flag_mismatch",
+                               "message_id_mismatch", "uid_changed", "ambiguous_guid")),
                            verdict=summary.get("verdict"), messages_compared=summary.get("messages_compared")))
     all_pass = all(g["status"] == "pass" for g in gates)
     return {"schema_version": 1, "scope": "advisory-go-no-go", "gates": gates,

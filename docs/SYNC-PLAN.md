@@ -45,7 +45,7 @@ restrict,from="<target address>",command="/usr/local/sbin/dsync-forced-command -
 
 ## Message-level verification
 
-On each side, export per account with that side's Dovecot: `doveadm -f tab fetch -u {ACCOUNT} "mailbox uid guid size.virtual flags hdr.message-id" all`. Then compare with `miabmig verify-messages --source-dir … --target-dir …`. Messages are matched by mailbox and UID, then by GUID. Virtual size (the plaintext size, so mailcow's encryption doesn't affect it), flags and hashed Message-IDs are compared. Gate G7 requires the verdict `consistent_messages`.
+Use the scoped metadata capture and exact comparison in [MESSAGE-VERIFICATION.md](MESSAGE-VERIFICATION.md). Legacy bulk TSV is diagnostic only because arbitrary Message-ID text has no reliable framing. Explicit incremental comparison tolerates target-only messages but is not an exact G7 pass. UID relocations and ambiguous GUIDs remain failures.
 
 ## Phases (per account)
 

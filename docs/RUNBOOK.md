@@ -15,7 +15,7 @@ This is a template. Copy it to private operations notes and fill it in there; ne
 | G4 sync plan ready | Every selected account is `ready_for_review` |
 | G5 owner decisions recorded | The decisions file has `choice`, `approved_by` and `date` for each required decision |
 | G6 post-sync metadata consistent | `verify_sync.py` verdict is `consistent_metadata` |
-| G7 message level consistent | `message_verify.py` verdict is `consistent_messages` |
+| G7 message level consistent | Schema 2 exact scoped capture comparison, all selected messages matched and no discrepancies (see [MESSAGE-VERIFICATION.md](MESSAGE-VERIFICATION.md)) |
 
 Decisions file (private; placeholders only shown):
 

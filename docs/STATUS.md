@@ -1,3 +1,31 @@
+# Review candidate — production-export message verification repair
+
+Base: `c7ee3ec15359571a07d70a1916b520610357f181`.
+Branch: `fix/message-verification-production-exports`. Independent repair only.
+See [MESSAGE-VERIFICATION.md](MESSAGE-VERIFICATION.md) for redacted failure
+evidence, verified upstream Dovecot source links, framing design, limitations,
+verdict policy and operator instructions. Original private exports and reports
+remain untouched; no production evidence was retrieved by this session.
+
+Local regression: 252 tests, 238 passed, 14 optional lab skips, zero failures.
+Command: `env -u DOCKER_HTTP_PROXY -u DOCKER_HTTPS_PROXY python3 -m unittest discover -s tests -v`.
+Syntax and diff checks passed. Added synthetic framing, ambiguous-GUID,
+destination-only, strict envelope, capture refusal, and gate regressions;
+added an opt-in real-Dovecot repeated-header regression and changed the
+encrypted-mailcow lab to exercise scoped capture. Neither real lab ran
+locally (Dovecot and the disposable lab are unavailable). Hosted results
+pending at checkpoint; inspect the exact pushed revision before promotion.
+No production execution, merge, private message access or retransmission.
+
+LH fallback: canonical private journal and CLI unavailable; this is a
+provisional Git checkpoint for later reconciliation. Session: ChatGPT GPT-6.2,
+configured reasoning effort unavailable. Next authorized action: verify hosted
+synthetic checks, run isolated mailcow lab and benchmark scoped capture, review
+the exact commit. Separately approve any new private metadata capture; preserve
+legacy evidence and investigate differences before considering cutover.
+
+---
+
 # Review candidate — already-provisioned finite quotas in sync planning
 
 Follow-up to `e52ae6e0d3ace5cc0c39ecdbe4f837fe97d9588b`.

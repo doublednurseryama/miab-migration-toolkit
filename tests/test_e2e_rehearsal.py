@@ -80,9 +80,10 @@ class RehearsalTests(unittest.TestCase):
         for side in ("s", "t"):
             (exports / side).mkdir(parents=True, exist_ok=True)
             for user in ("alpha@one.invalid", "bravo@one.invalid"):
-                (exports / side / f"{user}.tsv").write_text(
-                    "mailbox\tuid\tguid\tsize.virtual\tflags\thdr.message-id\n"
-                    "INBOX\t1\tg1\t10\t\\Seen\t<1@synth.invalid>\n")
+                (exports / side / f"{user}.json").write_text(json.dumps({
+                    "format": "doveadm-scoped-v1", "account": user, "count": 1, "records": [{
+                        "mailbox": "INBOX", "uid": 1, "guid": "g1", "size.virtual": 10,
+                        "flags": "\\Seen", "message_id_sha256": "a" * 64}]}))
         from message_verify import compare_dirs as compare_messages
         m_summary, m_details = compare_messages(exports / "s", exports / "t")
         messages = self.dir / "messages.json"

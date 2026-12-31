@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from lab.dovecot_lab import DovecotLab, available  # noqa: E402
 from lab import mailcow_verify  # noqa: E402
-from message_verify import compare_dirs  # noqa: E402
+from message_verify import compare_dirs, capture_scoped, parse_scoped, compare_account, parse_export, ExportError  # noqa: E402
 
 ENABLED = os.environ.get("MIAB_LAB_DOVECOT") == "1" and available()
 WRAPPER = ROOT / "contrib" / "dsync_forced_command.py"
@@ -62,6 +62,8 @@ class DovecotLabTests(unittest.TestCase):
         cls.lab.add_user("dst-flags@one.invalid")
         cls.lab.add_user("src-hyb@one.invalid")
         cls.lab.add_user("dst-hyb@one.invalid", create_maildir=False)
+        cls.lab.add_user("src-frame@one.invalid")
+        cls.lab.add_user("dst-frame@one.invalid")
         cls.lab.start()
         for n in (1, 2, 3):
             cls.lab.deliver("src-alpha@one.invalid", message(n))
@@ -70,7 +72,7 @@ class DovecotLabTests(unittest.TestCase):
         cls.lab.deliver("src-bravo@one.invalid", message(5))
         cls.allow = Path(cls.tmp.name) / "allow.json"
         cls.allow.write_text(json.dumps({"expires": "2099-01-01T00:00:00+00:00",
-                                         "accounts": ["src-alpha@one.invalid", "src-hyb@one.invalid"]}))
+                                         "accounts": ["src-alpha@one.invalid", "src-hyb@one.invalid", "src-frame@one.invalid"]}))
         os.chmod(cls.allow, 0o600)
 
     @classmethod
@@ -86,13 +88,39 @@ class DovecotLabTests(unittest.TestCase):
         args = ["sync", "-1", "-R"] if mode == "sync" else ["backup", "-R"]
         return self.lab.doveadm(*args, "-u", target, *remote, check=False)
 
-    def compare(self, src_user, dst_user):
+    def compare(self, src_user, dst_user, mode="exact"):
         d = Path(tempfile.mkdtemp(dir=self.tmp.name))
         (d / "s").mkdir()
         (d / "t").mkdir()
         (d / "s" / "alpha.tsv").write_text(self.lab.export(src_user))
         (d / "t" / "alpha.tsv").write_text(self.lab.export(dst_user))
-        return compare_dirs(d / "s", d / "t")[0]
+        return compare_dirs(d / "s", d / "t", mode=mode)[0]
+
+    def test_scoped_capture_real_dovecot(self):
+        import hashlib
+        src, dst = "src-frame@one.invalid", "dst-frame@one.invalid"
+        raw = message(8).replace(b"Message-ID: <8@synth.invalid>\r\n",
+                                 b"Message-ID: <8@synth.invalid>\t(comment)\r\n"
+                                 b"Message-ID: <duplicate@synth.invalid>\r\n")
+        self.lab.deliver(src, raw)
+        self.lab.deliver(src, message(7).replace(b"Message-ID: <7@synth.invalid>\r\n", b""))
+        with self.assertRaises(ExportError):
+            parse_export(self.lab.export(src))
+        expected = self.lab.doveadm("-f", "tab", "fetch", "-u", src, "hdr.message-id",
+                                    "mailbox", "INBOX", "uid", "1").stdout
+        value = expected.split(b"\n", 1)[1][:-1]
+        self.assertIn(b"\n", value)
+        self.assertIn(b"<duplicate@synth.invalid>", value)
+        before = capture_scoped(lambda args: self.lab.doveadm(*args).stdout, src)
+        self.assertEqual(before["count"], 2)
+        rec = next(r for r in before["records"] if r["uid"] == 1)
+        self.assertEqual(rec["message_id_sha256"], hashlib.sha256(value).hexdigest())
+        self.assertEqual(self.dsync("sync", dst, src).returncode, 0)
+        after = capture_scoped(lambda args: self.lab.doveadm(*args).stdout, dst)
+        counts, issues = compare_account(parse_scoped(json.dumps(before)), parse_scoped(json.dumps(after)))
+        self.assertEqual(counts["matched_messages"], 2)
+        self.assertEqual(counts["extra_on_target"], 0)
+        self.assertEqual(issues, [])
 
     def test_1_sync_through_wrapper_then_semantics(self):
         r = self.dsync("sync", "dst-alpha@one.invalid", "src-alpha@one.invalid")
@@ -102,8 +130,8 @@ class DovecotLabTests(unittest.TestCase):
         # Destination-only mail survives one-way sync ...
         self.lab.deliver("dst-alpha@one.invalid", message(9, " late"))
         self.assertEqual(self.dsync("sync", "dst-alpha@one.invalid", "src-alpha@one.invalid").returncode, 0)
-        s = self.compare("src-alpha@one.invalid", "dst-alpha@one.invalid")
-        self.assertEqual((s["verdict"], s["extra_on_target"]), ("consistent_messages", 1))
+        s = self.compare("src-alpha@one.invalid", "dst-alpha@one.invalid", mode="incremental")
+        self.assertEqual((s["verdict"], s["extra_on_target"]), ("source_messages_present", 1))
         # ... and backup refuses a destination with its own INBOX history (Dovecot 2.3.21:
         # "INBOX can't be deleted"), so once sync -1 has run, never switch to backup.
         self.assertNotEqual(self.dsync("backup", "dst-alpha@one.invalid", "src-alpha@one.invalid").returncode, 0)

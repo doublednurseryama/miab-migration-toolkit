@@ -1,7 +1,7 @@
 """MIAB -> mailcow migration toolkit: single entry point (read-only, offline).
 
 Subcommands forward to the individual tools:
-  inventory, target, storage, compat, plan, sync-plan, verify, verify-messages, diff, nextcloud, gate, capture,
+  inventory, target, storage, compat, plan, sync-plan, verify, verify-messages, capture-messages, diff, nextcloud, gate, capture,
   backup-chain, discover, restore-stage, gate-status,
   access-restore, hash-import, provision-apply, sieve-import, inbound-smtp-test,
   nextcloud-auth-plan
@@ -11,8 +11,8 @@ plus:
 
 A run directory is created with mode 0700 under --run-root (never inside a
 Git worktree); every file in it is written 0600. manifest.json records
-input fingerprints, step results and SHA-256 of each output. Nothing here
-contacts a server or writes to one.
+input fingerprints, step results and SHA-256 of each output. Offline run/guide do not contact a server. Explicit operator capture and
+guarded commands are documented separately.
 """
 import argparse
 import datetime
@@ -54,7 +54,7 @@ FORWARD = {
     "inventory": inventory.main, "target": target_inventory.main, "storage": storage_inventory.main,
     "compat": compat.main, "plan": plan.main, "sync-plan": sync_plan.main, "verify": verify_sync.main,
     "diff": diff_runs.main, "nextcloud": nextcloud_inventory.main, "gate": gates.main,
-    "capture": capture_target.main, "verify-messages": message_verify.main,
+    "capture": capture_target.main, "verify-messages": message_verify.main, "capture-messages": message_verify.capture_main,
     "backup-chain": duplicity_chain.main, "discover": discover.main,
     "restore-stage": restore_stage.main, "gate-status": credential_gate.main,
     "access-restore": access_restore.main, "hash-import": hash_import.main,

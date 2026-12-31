@@ -767,7 +767,9 @@ class Lab:
         for n in range(1, 6):
             msg = mailbox.MaildirMessage(
                 f"From: s{n}@synth.invalid\r\nTo: import@{DOMAIN}\r\nSubject: lab {n}\r\n"
-                f"Message-ID: <lab{n}@synth.invalid>\r\nDate: {email.utils.formatdate(0)}\r\n\r\nbody {n}\r\n")
+                f"Message-ID: <lab{n}@synth.invalid>\r\n"
+                + ("Message-ID: <duplicate@synth.invalid>\t(comment)\r\n" if n == 1 else "")
+                + f"Date: {email.utils.formatdate(0)}\r\n\r\nbody {n}\r\n")
             if n % 2:
                 msg.set_flags("S")
                 msg.set_subdir("cur")
@@ -789,14 +791,16 @@ class Lab:
         user = f"import@{DOMAIN}"
         r = self.dovecot("doveadm", "backup", "-R", "-u", user, "maildir:/tmp/lab-import", check=False)
         self.check("P7", "doveadm_backup_into_never_used_mailbox", r.returncode == 0, stderr_lines=len(r.stderr.splitlines()))
-        src = self.dovecot("doveadm", "-o", "mail_location=maildir:/tmp/lab-import", "-f", "tab", "fetch", "-u", user,
-                           FETCH_FIELDS, "all", check=False).stdout
-        dst = self.dovecot("doveadm", "-f", "tab", "fetch", "-u", user, FETCH_FIELDS, "all", check=False).stdout
+        src = message_verify.capture_scoped(
+            lambda args: self.dovecot("doveadm", "-o", "mail_location=maildir:/tmp/lab-import",
+                                      *args).stdout.encode("utf-8"), user)
+        dst = message_verify.capture_scoped(
+            lambda args: self.dovecot("doveadm", *args).stdout.encode("utf-8"), user)
         cmp_dir = tmp / "cmp"
         (cmp_dir / "s").mkdir(parents=True)
         (cmp_dir / "t").mkdir()
-        (cmp_dir / "s" / "import.tsv").write_text(src)
-        (cmp_dir / "t" / "import.tsv").write_text(dst)
+        (cmp_dir / "s" / f"{user}.json").write_text(json.dumps(src))
+        (cmp_dir / "t" / f"{user}.json").write_text(json.dumps(dst))
         summary = message_verify.compare_dirs(cmp_dir / "s", cmp_dir / "t")[0]
         self.check("P7", "message_level_match", summary["verdict"] == "consistent_messages"
                    and summary["messages_compared"] == 5, verdict=summary["verdict"],

@@ -52,7 +52,14 @@ class GateTests(unittest.TestCase):
         self.verify = self.dir / "verify.json"
         self.verify.write_text(json.dumps({"summary": {"verdict": "consistent_metadata"}, "details": []}))
         self.messages = self.dir / "messages.json"
-        self.messages.write_text(json.dumps({"summary": {"verdict": "consistent_messages", "messages_compared": 4}}))
+        self.messages.write_text(json.dumps({"summary": {
+            "verdict": "consistent_messages", "schema_version": 2, "comparison_mode": "exact",
+            "capture_formats": ["doveadm-scoped-v1"], "accounts_compared": 2,
+            "messages_compared": 4, "matched_messages": 4,
+            **{k: 0 for k in ("accounts_with_issues", "accounts_missing_export_on_source",
+                               "accounts_missing_export_on_target", "accounts_unparseable_export",
+                               "extra_on_target", "missing_on_target", "size_mismatch", "flag_mismatch",
+                               "message_id_mismatch", "uid_changed", "ambiguous_guid")}}}))
 
     def test_all_pass_still_needs_human(self):
         run = fake_run(self.dir / "run", CLEAN)
@@ -63,6 +70,16 @@ class GateTests(unittest.TestCase):
         self.assertEqual(r["overall"], "go_pending_human_approval")
         self.assertTrue(r["human_approval_required"])
         self.assertFalse(r["migration_ready"])
+
+    def test_g7_refuses_legacy_incremental_and_incomplete_reports(self):
+        run = fake_run(self.dir / "run", CLEAN)
+        original = json.loads(self.messages.read_text())
+        for changes in ({"schema_version": 1}, {"capture_formats": ["legacy-tsv-unverified"]},
+                        {"comparison_mode": "incremental"}, {"extra_on_target": 1},
+                        {"matched_messages": 3}, {"ambiguous_guid": 1}):
+            with self.subTest(changes=changes):
+                self.messages.write_text(json.dumps({"summary": dict(original["summary"], **changes)}))
+                self.assertEqual(evaluate(run, self.decisions, self.verify, message_details=self.messages)["overall"], "no_go")
 
     def test_missing_inputs_not_evaluated(self):
         run = fake_run(self.dir / "run", {k: v for k, v in CLEAN.items() if k != "sync_plan.json"})
