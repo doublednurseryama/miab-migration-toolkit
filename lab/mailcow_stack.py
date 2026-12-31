@@ -764,7 +764,9 @@ class Lab:
         storage = tmp / "user-data"
         (storage / "mail" / "mailboxes" / DOMAIN).mkdir(parents=True)  # Maildir(create=True) makes only the leaf
         md = mailbox.Maildir(str(storage / "mail" / "mailboxes" / DOMAIN / "import"), create=True)
-        for n in range(1, 6):
+        # Lab-only scale probe: unchanged verifier, larger synthetic fixture.
+        benchmark_count = 250
+        for n in range(1, benchmark_count + 1):
             msg = mailbox.MaildirMessage(
                 f"From: s{n}@synth.invalid\r\nTo: import@{DOMAIN}\r\nSubject: lab {n}\r\n"
                 f"Message-ID: <lab{n}@synth.invalid>\r\n"
@@ -791,11 +793,56 @@ class Lab:
         user = f"import@{DOMAIN}"
         r = self.dovecot("doveadm", "backup", "-R", "-u", user, "maildir:/tmp/lab-import", check=False)
         self.check("P7", "doveadm_backup_into_never_used_mailbox", r.returncode == 0, stderr_lines=len(r.stderr.splitlines()))
-        src = message_verify.capture_scoped(
-            lambda args: self.dovecot("doveadm", "-o", "mail_location=maildir:/tmp/lab-import",
-                                      *args).stdout.encode("utf-8"), user)
-        dst = message_verify.capture_scoped(
-            lambda args: self.dovecot("doveadm", *args).stdout.encode("utf-8"), user)
+        # Capture through the same binary subprocess interface as production's
+        # candidate, never text-mode stdout. Container ID is obtained from the
+        # disposable Compose project, not supplied by the operator.
+        container = self.compose("ps", "-q", "dovecot-mailcow").stdout.strip()
+        if not re.fullmatch(r"[0-9a-f]{12,64}", container):
+            raise LabCommandError("invalid isolated Dovecot container ID")
+        def checked(prefix, args):
+            result = subprocess.run(prefix + args, stdin=subprocess.DEVNULL,
+                                    capture_output=True, timeout=300, check=False)
+            if result.returncode or result.stderr:
+                raise LabCommandError("benchmark metadata read refused or failed")
+            return result.stdout
+
+        def measure(label, prefix):
+            previous = None
+            for _ in range(2):
+                calls = 0
+                def run(args):
+                    nonlocal calls
+                    calls += 1
+                    return checked(prefix, args)
+                start = time.monotonic()
+                data = message_verify.capture_scoped(run, user)
+                elapsed = time.monotonic() - start
+                valid = data["count"] == benchmark_count and (previous is None or previous == data)
+                self.check("P7", label + "_capture", valid, messages=data["count"],
+                           duration_seconds=round(elapsed, 3), commands=calls,
+                           messages_per_second=round(data["count"] / elapsed, 3))
+                print("CAPTURE_BENCHMARK " + json.dumps({"environment": label, "messages": data["count"],
+                      "elapsed_seconds": round(elapsed, 3), "commands": calls}), flush=True)
+                previous = data
+            return previous
+
+        from lab.dovecot_lab import DovecotLab
+        with tempfile.TemporaryDirectory(prefix="lab-capture-benchmark-") as local:
+            os.chmod(local, 0o755)
+            local_lab = DovecotLab(Path(local) / "dovecot")
+            local_maildir = local_lab.add_user(user)
+            shutil.copytree(restored, local_maildir, dirs_exist_ok=True)
+            subprocess.run(["chown", "-R", f"{local_lab.vmail.pw_uid}:{local_lab.vmail.pw_gid}",
+                            str(local_maildir)], check=True)
+            try:
+                local_lab.start()
+                measure("bare_dovecot", ["doveadm", "-c", str(local_lab.conf)])
+            finally:
+                local_lab.stop()
+
+        prefix = ["docker", "exec", container, "doveadm"]
+        src = measure("restored_plaintext_container", prefix + ["-o", "mail_location=maildir:/tmp/lab-import"])
+        dst = measure("encrypted_mailcow_container", prefix)
         cmp_dir = tmp / "cmp"
         (cmp_dir / "s").mkdir(parents=True)
         (cmp_dir / "t").mkdir()
@@ -803,7 +850,7 @@ class Lab:
         (cmp_dir / "t" / f"{user}.json").write_text(json.dumps(dst))
         summary = message_verify.compare_dirs(cmp_dir / "s", cmp_dir / "t")[0]
         self.check("P7", "message_level_match", summary["verdict"] == "consistent_messages"
-                   and summary["messages_compared"] == 5, verdict=summary["verdict"],
+                   and summary["messages_compared"] == benchmark_count, verdict=summary["verdict"],
                    messages=summary["messages_compared"])
         files = self.dovecot("sh", "-c", f"find /var/vmail/{DOMAIN}/import -type f -path '*/cur/*' -o "
                                          f"-type f -path '*/new/*'", check=False).stdout.split()
