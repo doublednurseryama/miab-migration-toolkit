@@ -103,10 +103,14 @@ def parse_time(value):
     return t
 
 
-def verify_plan(p, db, api_dir, inputs, policy, now):
+def verify_plan(p, db, api_dir, inputs, policy, now, resume=False):
     if p.get("kind") != "dry-run-provisioning-plan" or p.get("executable") is not False:
         raise Refused("not the standard non-executable reviewed plan")
-    expected = plan.build_plan(db, api_dir, policy=policy, inputs=inputs)
+    resume_domain = inputs.get("resume_empty_domain")
+    if resume != bool(resume_domain):
+        raise Refused("empty-domain recovery needs the explicit recovery mode")
+    expected = plan.build_plan(db, api_dir, domains=[resume_domain] if resume else None,
+                               policy=policy, inputs=inputs)
     for field in ("actions", "owner_approvals", "snapshots", "selection", "plan_blockers"):
         if p.get(field) != expected[field]:
             raise Refused("reviewed plan differs from regeneration")
@@ -121,7 +125,16 @@ def verify_plan(p, db, api_dir, inputs, policy, now):
     objects = {a["object"] for a in p["actions"] if a["op"] in ("create_mailbox", "create_alias")}
     domains = {a["object"] for a in p["actions"] if a["op"] == "create_domain"}
     if not domains:
-        raise Refused("initial new-domain staging only")
+        raise Refused("domain staging plan required")
+    if resume:
+        if domains != {resume_domain}:
+            raise Refused("recovery is restricted to one existing domain")
+        saved = read(api_dir / plan.ENDPOINTS["domains"])
+        matches = [r for r in saved if r.get("domain_name") == resume_domain]
+        domain_action = next(a for a in p["actions"] if a["op"] == "create_domain")
+        if (len(matches) != 1 or domain_action["status"] != "exists_skip"
+                or provision_apply._domain_matches(matches[0], domain_action["params"])):
+            raise Refused("existing domain settings do not match recovery plan")
     for domain in domains:
         limits = next(a["params"] for a in p["actions"] if a["op"] == "create_domain" and a["object"] == domain)
         quotas = [a["params"]["quota"] for a in p["actions"]
@@ -132,8 +145,10 @@ def verify_plan(p, db, api_dir, inputs, policy, now):
                 or len(aliases) > limits["aliases"]):
             raise Refused("domain allocations exceed approved limits")
     for a in p["actions"]:
-        if a["status"] != "proposed":
-            raise Refused("only new proposed objects allowed; partial run needs review")
+        if a["status"] != "proposed" and not (
+                resume and a["op"] == "create_domain" and a["object"] == resume_domain
+                and a["status"] == "exists_skip"):
+            raise Refused("only new objects and the verified recovery domain allowed")
         q = a["params"]
         if a["op"] == "create_domain":
             if q["active"] != 1 or q["restart_sogo"] != 1:
@@ -152,8 +167,9 @@ def verify_plan(p, db, api_dir, inputs, policy, now):
             raise Refused("operation outside initial staging scope")
 
 
-def verify_authorization(a, url, files, now):
-    if (a.get("scope") != "initial-production-staging" or a.get("approved") is not True
+def verify_authorization(a, url, files, now, resume=False):
+    scope = "empty-domain-production-recovery" if resume else "initial-production-staging"
+    if (a.get("scope") != scope or a.get("approved") is not True
             or a.get("origin") != url or a.get("sha256") != {k: digest(v) for k, v in files.items()}
             or not dt.timedelta(0) < parse_time(a["expires"]) - now <= dt.timedelta(minutes=30)
             or not all(isinstance(a.get(k), str) and a[k].strip()
@@ -176,6 +192,8 @@ def main(argv=None):
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--authorization", type=Path)
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--resume-empty-domain", action="store_true",
+                        help="only an explicitly approved, empty, matching existing domain")
     args = parser.parse_args(argv)
     try:
         origin(args.base_url)
@@ -191,9 +209,12 @@ def main(argv=None):
         inputs = plan.load_inputs(args.inputs)
         policy = plan.load_policy(args.policy)
         now = dt.datetime.now(dt.timezone.utc)
-        verify_plan(p, args.source_db, args.api_dir, inputs, policy, now)
+        verify_plan(p, args.source_db, args.api_dir, inputs, policy, now, args.resume_empty_domain)
+        if any(a["op"] == "create_domain" and a["object"] == origin(args.base_url).hostname
+               for a in p["actions"]):
+            raise Refused("domain matches HTTPS hostname; verify configured mail hostname")
         if args.execute:
-            verify_authorization(read(args.authorization), args.base_url, files, now)
+            verify_authorization(read(args.authorization), args.base_url, files, now, args.resume_empty_domain)
         api = LocalAPI(args.base_url, capture_target.read_api_key(private(args.api_key_file)))
         # Existing executor also locks its receipt directory. This lock encloses drift preflight.
         receipt_dir = args.receipt_dir
@@ -208,12 +229,17 @@ def main(argv=None):
         with os.fdopen(fd, "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             verify_live(api, args.api_dir)
+            if args.resume_empty_domain:
+                action = next(a for a in p["actions"] if a["op"] == "create_domain")
+                cur = provision_apply.Target(api).domain(action["object"])
+                if not cur or provision_apply._domain_matches(cur, action["params"]):
+                    raise Refused("live recovery domain differs from approved settings")
             if p["snapshots"] != plan._snapshot_fingerprints(args.source_db, args.api_dir):
                 raise Refused("snapshot changed during preflight")
             # Recheck expiration after live GETs; never automatically retry an interrupted run.
             if args.execute:
                 verify_authorization(read(args.authorization), args.base_url, files,
-                                     dt.datetime.now(dt.timezone.utc))
+                                     dt.datetime.now(dt.timezone.utc), args.resume_empty_domain)
             result = provision_apply.run(provision_apply.Target(api), p, args.source_db,
                                          receipt_dir, execute=args.execute)
         print(json.dumps(result, indent=2))

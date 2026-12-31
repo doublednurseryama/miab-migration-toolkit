@@ -1,3 +1,23 @@
+# Review candidate — empty-domain staging recovery
+
+Separate follow-up to the initial staging candidate at
+`5085694290c13feeadc4768b73b9f5371c456f5d`. New explicit single-domain
+recovery mode verifies an approved empty target domain and never writes
+that domain. Fresh capture, exact plan regeneration, TLS, live drift,
+short-lived distinct authorization scope, finite quotas and disabled
+mailbox access remain required. Hostname-based forwarding is deliberately
+outside this stage. The initial mode rejects the recovery input and
+creation of the HTTPS origin hostname. See [PRODUCTION-STAGING.md](PRODUCTION-STAGING.md).
+Synthetic regression: 241 tests, 228 passed, 13 optional skips, zero failures
+(test subprocess unsets inherited DOCKER_HTTP_PROXY and DOCKER_HTTPS_PROXY).
+Five additional synthetic tests cover recovery and refusal paths. No real
+production recovery test or hosted validation of this candidate yet.
+No activation, sync, routing or DNS changes authorized by the candidate.
+Session attribution: ChatGPT GPT-6.2, reasoning effort not exposed.
+Private continuity journal not available here; provisional Git checkpoint.
+
+---
+
 # Review candidate — finite quotas and guarded initial staging
 
 Base: validated branch revision `bdfd7574e382efff1ab0cbd4a18ee578f70ff79b`.

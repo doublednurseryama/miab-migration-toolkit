@@ -159,8 +159,15 @@ def _route_inputs(data):
         if _domain(user) in domains:
             raise InputError("finite and unlimited quota approvals overlap")
         finite[user] = quota
-    return {"allow_unlimited_quota": domains, "alias_routes": clean,
-            "unlimited_to_finite_mib": finite}
+    resume = data.get("resume_empty_domain")
+    if resume is not None and (not isinstance(resume, str)
+                               or not re.fullmatch(r"[a-zA-Z0-9.-]+", resume)):
+        raise InputError("resume_empty_domain must name one domain")
+    result = {"allow_unlimited_quota": domains, "alias_routes": clean,
+              "unlimited_to_finite_mib": finite}
+    if resume is not None:
+        result["resume_empty_domain"] = resume.lower()
+    return result
 
 
 def _approved_source(src, approvals):
@@ -336,11 +343,27 @@ class Planner:
             if s[1:] not in domain_aliases and not (s.startswith("@") and d and all(x.startswith("@") for x in d))}
         needed.discard("")
         overrides = self.inputs["unlimited_to_finite_mib"]
+        resume = self.inputs.get("resume_empty_domain")
+        if resume is not None:
+            if (any(v != "ok" for v in tgt["endpoint_status"].values())
+                    or tgt["malformed_records"] or tgt["missing_fields"]
+                    or self.domains_filter != {resume} or self.accounts_filter or needed != {resume}
+                    or resume not in t_domains or resume in t_alias_domains
+                    or resume not in self.inputs["domains"]
+                    or any(_domain(u) == resume for u in t_mailboxes)
+                    or any(_domain(a) == resume or any(_domain(d) == resume for d in row["goto"])
+                           for a, row in t_aliases.items())
+                    or any(row["target_domain"] == resume for row in t_alias_domains.values())
+                    or t_domains[resume]["active"] != 1
+                    or t_domains[resume]["max_quota_for_mbox"] != self.inputs["domains"][resume]["maxquota_mib"] * MIB):
+                raise InputError("recovery requires one explicitly selected matching empty domain")
+            if not sel_users or set(overrides) != set(sel_users):
+                raise InputError("recovery requires explicit finite quotas for every selected mailbox")
         if set(overrides) - set(sel_users):
             raise InputError("finite quota approval refers to an unselected mailbox")
         for dom in {_domain(u) for u in overrides}:
-            # Deliberately only support the initial creation of a new domain here.
-            if dom in t_domains or dom in t_alias_domains or dom not in self.inputs["domains"]:
+            # A matching empty existing domain requires the separate explicit recovery decision.
+            if (dom in t_domains and dom != resume) or dom in t_alias_domains or dom not in self.inputs["domains"]:
                 raise InputError("finite quota approval requires explicit new-domain limits")
             limits = self.inputs["domains"][dom]
             members = [q for u, q in sel_users.items() if _domain(u) == dom]
@@ -353,7 +376,16 @@ class Planner:
         domain_ids = {}
         for dom in sorted(needed):
             if dom in t_domains:
-                domain_ids[dom] = self.add("create_domain", dom, status="exists_skip")
+                if dom == resume:
+                    lim = self.inputs["domains"][dom]
+                    domain_ids[dom] = self.add("create_domain", dom, {
+                        "domain": dom, "active": 1, "maxquota": lim["maxquota_mib"],
+                        "defquota": lim["defquota_mib"], "quota": lim["quota_mib"],
+                        "mailboxes": lim["mailboxes"], "aliases": lim["aliases"],
+                        "restart_sogo": RESTART_SOGO}, status="exists_skip",
+                        reason="approved_empty_domain_recovery")
+                else:
+                    domain_ids[dom] = self.add("create_domain", dom, status="exists_skip")
             elif dom in t_alias_domains:
                 domain_ids[dom] = self.add("create_domain", dom, status="conflict",
                                            reason="exists_on_target_as_alias_domain")
@@ -584,7 +616,9 @@ def build_plan(db, api_dir, domains=None, accounts=None, now=None, policy=None, 
         "actions": actions,
         "action_counts": counts,
         "sender_acl_review": planner.sender_acl_review,
-        "owner_approvals": {k: planner.inputs[k] for k in ("allow_unlimited_quota", "alias_routes", "unlimited_to_finite_mib")},
+        "owner_approvals": {k: planner.inputs[k] for k in
+                            ("allow_unlimited_quota", "alias_routes", "unlimited_to_finite_mib", "resume_empty_domain")
+                            if k in planner.inputs},
         "notes": [
             "Dry run only: no apply step exists. Review every action.",
             "Passwords: mailcow API takes plaintext only; hash import is a separate unverified step.",

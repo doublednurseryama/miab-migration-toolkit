@@ -57,3 +57,28 @@ production TLS/authorization wrapper has not been exercised on a live
 deployment. Independently review it and exact hosted test evidence before
 any operator release; verify target backup and fencing separately. No
 production writes have occurred.
+
+## Empty-domain recovery candidate
+
+The initial executor deliberately stops on a failed write; manual reruns
+against the old target inventory are not supported. This follow-up supports
+only a single explicitly selected, already-created, empty domain with exactly
+the approved limits. Private inputs must specify `resume_empty_domain` and
+finite quota overrides for every selected mailbox. Build the plan with that
+one `--domain` and fresh source and target captures. Other domains and
+hostname-based forwarding routes are outside this stage; preserve and review
+those routes separately. The source database is not changed.
+
+The production executor requires `--resume-empty-domain` and a distinct
+short-lived authorization scope `empty-domain-production-recovery`.
+It compares all live GET responses and the individual domain settings before
+writes. Existing mailboxes, aliases, alias-domain relationships, malformed
+inventory, quota drift and unexpected selection are refused. The matching
+domain is recorded as exists_skip, never written. All other actions must be
+new finite-quota, login-disabled password-preserving mailboxes or local
+ordinary aliases. A domain equal to the HTTPS origin hostname is refused;
+the operator must independently confirm the actual configured mail hostname
+if different from the proxy hostname. No mail routing edits, activation or
+cutover are permitted. A rejected write must trigger another review, not a
+blind replay. The recovery path has synthetic coverage only until separately
+validated; no production release is implied.
