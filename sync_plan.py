@@ -26,7 +26,7 @@ import sys
 
 from compat import compare
 from inventory import UnsupportedSchema, source_facts
-from plan import MIB, InputError, PlanRefused, Planner, _snapshot_fingerprints, load_inputs, write_private
+from plan import MIB, InputError, PlanRefused, Planner, _snapshot_fingerprints, _route_inputs, load_inputs, write_private
 from policy import PolicyError, load_policy
 from storage_inventory import sieve_account_facts, storage_facts
 from target_inventory import target_facts
@@ -220,7 +220,32 @@ def build_sync_plan(db, api_dir, mailboxes_root, domains=None, accounts=None, no
     src, tgt = source_facts(db), target_facts(api_dir)
     storage = storage_facts(mailboxes_root)
     sieve = sieve_account_facts(sieve_root) if sieve_root is not None else None
-    planner = Planner(src, tgt, domains, accounts, policy, inputs)
+    # A finite quota conversion already applied to an existing mailbox needs
+    # explicit owner approval and exact readback. Recognize it here, in the
+    # offline sync planner only; never modify the source snapshot or loosen
+    # provisioning's new/empty-domain restrictions.
+    planner_inputs = dict(inputs or {})
+    approvals = _route_inputs(planner_inputs)
+    remaining = dict(approvals["unlimited_to_finite_mib"])
+    planner_src = dict(src, users=dict(src["users"]))
+    confirmed = {}
+    selected_domains = {d.lower() for d in domains or []}
+    selected_accounts = {a.lower() for a in accounts or []}
+    for user, quota in list(remaining.items()):
+        existing = (tgt["mailboxes"] or {}).get(user)
+        if existing is None:
+            continue  # retain the normal initial-provisioning approval path
+        if (src["users"].get(user, (None,))[0] != "unlimited"
+                or existing["quota"] != quota * MIB
+                or ((selected_domains or selected_accounts)
+                    and user not in selected_accounts
+                    and user.rsplit("@", 1)[-1] not in selected_domains)):
+            raise InputError("existing finite quota approval does not match selected source and target")
+        planner_src["users"][user] = ("megabytes", quota * MIB)
+        confirmed[user] = quota
+        del remaining[user]
+    planner_inputs["unlimited_to_finite_mib"] = remaining
+    planner = Planner(planner_src, tgt, domains, accounts, policy, planner_inputs)
     actions = planner.build()
     by_obj = {a["object"]: a for a in actions if a["op"] == "create_mailbox"}
     items = [plan_account(u, by_obj.get(u), (tgt["mailboxes"] or {}).get(u), storage, sieve, transport)
@@ -237,6 +262,7 @@ def build_sync_plan(db, api_dir, mailboxes_root, domains=None, accounts=None, no
                       "accounts": sorted(a.lower() for a in accounts or [])},
         "snapshots": _snapshot_fingerprints(db, api_dir),
         "plan_blockers": blockers,
+        "confirmed_existing_finite_quotas_mib": confirmed,
         "accounts": items,
         "archived_maildirs_not_planned": archived,
         "status_counts": dict(sorted(counts.items())),

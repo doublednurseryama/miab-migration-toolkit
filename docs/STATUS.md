@@ -1,3 +1,20 @@
+# Review candidate — already-provisioned finite quotas in sync planning
+
+Follow-up to `e52ae6e0d3ace5cc0c39ecdbe4f837fe97d9588b`.
+Offline sync planner now recognizes explicit existing quota conversions
+only for selected unlimited source accounts with an exact matching
+existing target finite quota. The source snapshot and its fingerprint
+are preserved; the one-way sync method and missing-Maildir decisions
+remain unchanged. No provisioning execution guard changed. New synthetic
+regression covers approval, mismatch, unselected account, original
+fingerprint and continued provisioning refusal. Local regression:
+242 tests, 229 passed, 13 optional skips, zero failures. Test subprocess
+unsets inherited DOCKER_HTTP_PROXY and DOCKER_HTTPS_PROXY. Hosted checks
+pending. No transfer or production authorization implied. Session:
+ChatGPT GPT-6.2, reasoning effort not exposed; private journal unavailable.
+
+---
+
 # Review candidate — empty-domain staging recovery
 
 Separate follow-up to the initial staging candidate at

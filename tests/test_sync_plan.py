@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 import compat
-from plan import MIB
+from plan import MIB, InputError, _fingerprint, build_plan
 from policy import load_policy
 from sync_plan import build_sync_plan, summary
 import synthetic
@@ -67,6 +67,41 @@ class SyncPlanTests(unittest.TestCase):
         self.assertEqual((with_inputs["status"], with_inputs["phases"][0]["method"]),
                          ("ready_for_review", "dsync_backup"))
         self.assertEqual(with_inputs["phases"][0]["transport"], "ssh-dsync-push")
+
+    def test_approved_existing_finite_quota_conversion_sync_only(self):
+        user = "one@existing.invalid"
+        db = synthetic.make_miab(self.dir / "finite.sqlite", users=[
+            (user, "{SHA512-CRYPT}$6$synthsalt$synthhash", "", "0")],
+            aliases=[], auto=[], mfa=[])
+        maildir(self.mail / "existing.invalid" / "one")
+        api = synthetic.make_target(self.dir / "finite-target", {
+            "domain_all.json": [{"domain_name": "existing.invalid",
+                                 "max_quota_for_mbox": 15360 * MIB, "active": 1}],
+            "mailbox_all.json": [{"username": user, "quota": 15360 * MIB,
+                                  "active": 2, "messages": 0, "sender_acl": []}],
+            "alias_all.json": [], "alias_domain_all.json": []})
+        inputs = {"domains": {"existing.invalid": {"maxquota_mib": 15360,
+                  "defquota_mib": 15360, "quota_mib": 204800, "mailboxes": 30, "aliases": 100}},
+                  "unlimited_to_finite_mib": {user: 15360}}
+        before = _fingerprint(db)
+        without = self.items(build_sync_plan(db, api, self.mail))[user]
+        self.assertEqual(without["status"], "blocked")
+        p = build_sync_plan(db, api, self.mail, inputs=inputs)
+        a = self.items(p)[user]
+        self.assertEqual(a["status"], "ready_for_review")
+        self.assertEqual(a["quota_bytes"], 15360 * MIB)
+        self.assertEqual(a["phases"][0]["method"], "dsync_sync_one_way")
+        self.assertEqual(p["confirmed_existing_finite_quotas_mib"], {user: 15360})
+        self.assertEqual(p["snapshots"]["source_db"], before)
+        self.assertEqual(_fingerprint(db), before)
+        with self.assertRaises(InputError):
+            build_plan(db, api, inputs=inputs)
+        inputs["unlimited_to_finite_mib"][user] = 10240
+        with self.assertRaises(InputError):
+            build_sync_plan(db, api, self.mail, inputs=inputs)
+        inputs["unlimited_to_finite_mib"][user] = 15360
+        with self.assertRaises(InputError):
+            build_sync_plan(db, api, self.mail, domains=["another.invalid"], inputs=inputs)
 
     def test_methods_and_guards(self):
         plan = build_sync_plan(self.db, self.api, self.mail)

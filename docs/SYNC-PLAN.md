@@ -113,3 +113,16 @@ Profiles without a live SSH path (`staged-maildir`, `backup-restore`) have no ro
 - A message delivered to mailcow after cutover and a flag set there came back to the source.
 - mailcow was unchanged.
 - Source and mailcow then agreed on all 9 messages (0 missing, size, flag or Message-ID mismatches).
+
+### Previously approved finite quota conversions
+
+When a source mailbox was unlimited but has already been provisioned with
+an owner-approved finite quota, pass the existing
+`unlimited_to_finite_mib` approvals to the offline sync planner. For an
+existing target mailbox, the planner requires the source snapshot to
+still report unlimited, the selected account to match, and the current
+target quota to equal the explicitly approved MiB value exactly. It records
+the confirmed conversions in the private plan and preserves the original
+source DB fingerprint. The initial phase remains one-way sync, never
+backup. Mismatches refuse planning; missing source Maildirs remain an
+explicit decision. The provisioning and recovery guards are unchanged.
