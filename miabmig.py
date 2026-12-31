@@ -39,6 +39,7 @@ import nextcloud_auth_plan
 import nextcloud_inventory
 import plan
 import provision_apply
+import production_provision
 import sieve_import
 import restore_stage
 import storage_inventory
@@ -57,7 +58,7 @@ FORWARD = {
     "backup-chain": duplicity_chain.main, "discover": discover.main,
     "restore-stage": restore_stage.main, "gate-status": credential_gate.main,
     "access-restore": access_restore.main, "hash-import": hash_import.main,
-    "provision-apply": provision_apply.main, "sieve-import": sieve_import.main,
+    "provision-apply": provision_apply.main, "production-provision": production_provision.main, "sieve-import": sieve_import.main,
     "inbound-smtp-test": inbound_smtp.main, "nextcloud-auth-plan": nextcloud_auth_plan.main,
 }
 

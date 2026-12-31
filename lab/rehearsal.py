@@ -693,6 +693,45 @@ def run(lab, fetch_fields, host, base_domain):
           and state["active"] == "1" and state["sogo_access"] == "1")
 
 
+    # Exercise the new finite quota mapping on real isolated mailcow, without
+    # invoking the production entry point or weakening any lab guard.
+    finite_dom = "finite-approval.test"
+    finite_user = "user@" + finite_dom
+    finite_db = work / "finite-approval.sqlite"
+    with sqlite3.connect(finite_db) as c:
+        c.executescript(MIAB_SCHEMA)
+        c.execute("INSERT INTO users(email,password,quota) VALUES (?,?,?)", (finite_user, hashed, "0"))
+    os.chmod(finite_db, 0o600)
+    finite_inputs = work / "finite-approval-inputs.json"
+    finite_inputs.write_text(json.dumps({
+        "domains": {finite_dom: {"maxquota_mib": 15360, "defquota_mib": 15360,
+                                 "quota_mib": 204800, "mailboxes": 30, "aliases": 100}},
+        "unlimited_to_finite_mib": {finite_user: 15360}}))
+    os.chmod(finite_inputs, 0o600)
+    finite_plan = work / "finite-approval-plan.json"
+    rc, _, err = cli("plan", "--db", finite_db, "--api-dir", capture("cap-finite-approval"),
+                     "--out", finite_plan, "--policy", probe_policy, "--inputs", finite_inputs)
+    if not check("approved_finite_quota_plan_ready", rc == 0 and finite_plan.exists()
+                 and private(finite_plan)["readiness"]["ready"], rc=rc, stderr=err):
+        return
+    rc, result, err = cli("provision-apply", "--plan", finite_plan, "--source-db", finite_db,
+                          "--base-url", base_url, "--api-key-file", key, "--ca-file", lab.ca,
+                          "--receipt-dir", work / "finite-approval-receipts", "--execute")
+    if not check("approved_finite_quota_apply_verified", rc == 0 and result
+                 and result["result_counts"] == {"applied_verified": 2}, rc=rc, stderr=err):
+        return
+    lab.wait_sogo()
+    state, _ = lab.api().mailbox(finite_user)
+    mailbox = lab.api()._call("GET", f"/api/v1/get/mailbox/{finite_user}")
+    check("approved_finite_quota_readback", str(mailbox.get("quota")) == str(15360 * 1024**2)
+          and state["active"] == "2" and state["force_pw_update"] == "0" and state["sogo_access"] == "0")
+    lab.flush_auth_cache()
+    lab.expect(PHASE, "finite_quota_staged_login_refused", lab.imap, finite_user, password, "refused")
+    lab.post("/api/v1/edit/mailbox", {"items": [finite_user], "attr": {"active": "1"}})
+    lab.flush_auth_cache()
+    lab.expect(PHASE, "finite_quota_original_password_after_activation", lab.imap, finite_user, password, "ok")
+
+
 def count(tsv):
     """Messages in a doveadm -f tab export (the first line is the header)."""
     return sum(1 for line in tsv.splitlines() if line.strip() and not line.startswith("mailbox\t"))

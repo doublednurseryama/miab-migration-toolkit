@@ -148,7 +148,19 @@ def _route_inputs(data):
         clean.append({"source_kind": r["source_kind"], "source": source,
                       "expected_destinations": addresses(r["expected_destinations"]),
                       "destinations": addresses(r["destinations"])})
-    return {"allow_unlimited_quota": domains, "alias_routes": clean}
+    quotas = data.get("unlimited_to_finite_mib", {})
+    if not isinstance(quotas, dict):
+        raise InputError("finite quota approvals must be an object")
+    finite = {}
+    for user, quota in quotas.items():
+        user = address(user)
+        if user in finite or not isinstance(quota, int) or isinstance(quota, bool) or quota <= 0:
+            raise InputError("finite quota approvals need unique accounts and positive integer MiB")
+        if _domain(user) in domains:
+            raise InputError("finite and unlimited quota approvals overlap")
+        finite[user] = quota
+    return {"allow_unlimited_quota": domains, "alias_routes": clean,
+            "unlimited_to_finite_mib": finite}
 
 
 def _approved_source(src, approvals):
@@ -174,7 +186,12 @@ def _approved_source(src, approvals):
                 raise InputError("automatic route overlaps a configured alias")
             configured.append(replacement)
             auto_sources.add(source)
-    return dict(src, aliases=configured), auto_sources
+    users = dict(src["users"])
+    for user, quota in approvals["unlimited_to_finite_mib"].items():
+        if users.get(user, (None,))[0] != "unlimited":
+            raise InputError("finite quota approval requires a source unlimited mailbox")
+        users[user] = ("megabytes", quota * MIB)
+    return dict(src, aliases=configured, users=users), auto_sources
 
 
 def _ordered_aliases(rows):
@@ -318,6 +335,20 @@ class Planner:
             _domain(s) or s[1:] for s, d, _ in sel_aliases
             if s[1:] not in domain_aliases and not (s.startswith("@") and d and all(x.startswith("@") for x in d))}
         needed.discard("")
+        overrides = self.inputs["unlimited_to_finite_mib"]
+        if set(overrides) - set(sel_users):
+            raise InputError("finite quota approval refers to an unselected mailbox")
+        for dom in {_domain(u) for u in overrides}:
+            # Deliberately only support the initial creation of a new domain here.
+            if dom in t_domains or dom in t_alias_domains or dom not in self.inputs["domains"]:
+                raise InputError("finite quota approval requires explicit new-domain limits")
+            limits = self.inputs["domains"][dom]
+            members = [q for u, q in sel_users.items() if _domain(u) == dom]
+            quotas = [_quota_mib(*q)[0] for q in members]
+            if any(q is None or q <= 0 for q in quotas):
+                raise InputError("finite quota domain must have finite quotas for all selected mailboxes")
+            if len(quotas) > limits["mailboxes"] or sum(quotas) > limits["quota_mib"]:
+                raise InputError("finite quota domain allocation exceeds approved limits")
 
         domain_ids = {}
         for dom in sorted(needed):
@@ -553,7 +584,7 @@ def build_plan(db, api_dir, domains=None, accounts=None, now=None, policy=None, 
         "actions": actions,
         "action_counts": counts,
         "sender_acl_review": planner.sender_acl_review,
-        "owner_approvals": {k: planner.inputs[k] for k in ("allow_unlimited_quota", "alias_routes")},
+        "owner_approvals": {k: planner.inputs[k] for k in ("allow_unlimited_quota", "alias_routes", "unlimited_to_finite_mib")},
         "notes": [
             "Dry run only: no apply step exists. Review every action.",
             "Passwords: mailcow API takes plaintext only; hash import is a separate unverified step.",

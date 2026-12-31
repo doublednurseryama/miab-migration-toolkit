@@ -1,3 +1,28 @@
+# Review candidate — finite quotas and guarded initial staging
+
+Base: validated branch revision `bdfd7574e382efff1ab0cbd4a18ee578f70ff79b`.
+Separate candidate only; main and all production hosts unchanged. Explicit
+snapshot-bound unlimited-to-finite quota approvals preserve the original
+source fingerprint; no password reset or credential-policy relaxation.
+A separate initial-staging command adds exact plan regeneration, private
+short-lived owner authorization, local TLS with normal certificate checks,
+full live target drift preflight, scoped creation operations, lock and receipts.
+Existing lab-only commands unchanged. See [PRODUCTION-STAGING.md](PRODUCTION-STAGING.md).
+
+Eight new synthetic tests pass. Local full regression: 236 tests, 223 passed,
+13 opt-in skips, zero failures (test subprocess only unsets inherited
+DOCKER_HTTP_PROXY and DOCKER_HTTPS_PROXY; no guard relaxed). Hosted lab
+evidence remains pending; new real lab finite quota probe uses the existing
+lab-only command. No production release, connectivity, execution or cutover
+approval. Backup and isolation receipt references are attestations, not proof.
+Production sync, activation and Sieve restoration remain separately gated.
+Next: exact hosted CI and independent review, then separately verify backup,
+isolation and authorize a read-only operator preflight. No automatic promotion.
+Session attribution: ChatGPT GPT-6.2; reasoning effort not exposed. LH CLI not
+available; provisional Git checkpoint, reconcile into private journal later.
+
+---
+
 # Review candidate — explicit quota and alias-route approvals
 
 Base: verified GitHub main `44c95e69c1794d8a050b391f7668667fd4d06666`.

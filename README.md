@@ -4,6 +4,8 @@
 
 Start with [current status](docs/STATUS.md) and [agent onboarding](AGENTS.md).
 
+A separate [initial staging candidate](docs/PRODUCTION-STAGING.md) is under review; no production release or authorization.
+
 > **Required: create every mailcow domain with `restart_sogo=1`.** SOGo learns which domains exist only when its container starts, and `add/domain` restarts it only when `restart_sogo=1` is sent (the default is 0). Without the restart, CalDAV/CardDAV and ActiveSync answer **403 even for correct passwords** while IMAP, POP3 and SMTP work. If a domain was created without it, restart SOGo (`docker compose restart sogo-mailcow`) before testing DAV or EAS. The provisioning plan sets `restart_sogo: 1` on every `create_domain`. Evidence: [docs/MAILCOW-LAB.md](docs/MAILCOW-LAB.md).
 
 ```sh
