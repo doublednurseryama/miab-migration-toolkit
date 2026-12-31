@@ -13,14 +13,20 @@ Syntax and diff checks passed. Added synthetic framing, ambiguous-GUID,
 destination-only, strict envelope, capture refusal, and gate regressions;
 added an opt-in real-Dovecot repeated-header regression and changed the
 encrypted-mailcow lab to exercise scoped capture. Neither real lab ran
-locally (Dovecot and the disposable lab are unavailable). Hosted results
-pending at checkpoint; inspect the exact pushed revision before promotion.
+locally (Dovecot and the disposable lab are unavailable). Hosted synthetic workflow [53037155815](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/53037155815)
+passed at executable revision `1fa3fad45ef8670baafa049474862016c89f6e98`: all four
+Python matrix jobs (3.10/3.12/3.13/3.14) and packaging smoke tests passed.
+The isolated Dovecot/Duplicity/OpenSSH job passed 14/14 with no skips,
+including `test_scoped_capture_real_dovecot` (observed in job log).
+The separate full Mailcow-container lab has not run for this repair;
+its branch trigger does not cover this fix branch. No timing benchmark yet.
+This receipt changes documentation only; the tested executable tree is unchanged.
 No production execution, merge, private message access or retransmission.
 
 LH fallback: canonical private journal and CLI unavailable; this is a
 provisional Git checkpoint for later reconciliation. Session: ChatGPT GPT-6.2,
-configured reasoning effort unavailable. Next authorized action: verify hosted
-synthetic checks, run isolated mailcow lab and benchmark scoped capture, review
+configured reasoning effort unavailable. Next authorized action: run the isolated
+Mailcow lab and benchmark scoped capture, review
 the exact commit. Separately approve any new private metadata capture; preserve
 legacy evidence and investigate differences before considering cutover.
 
