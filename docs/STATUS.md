@@ -18,17 +18,37 @@ passed at executable revision `1fa3fad45ef8670baafa049474862016c89f6e98`: all fo
 Python matrix jobs (3.10/3.12/3.13/3.14) and packaging smoke tests passed.
 The isolated Dovecot/Duplicity/OpenSSH job passed 14/14 with no skips,
 including `test_scoped_capture_real_dovecot` (observed in job log).
-The separate full Mailcow-container lab has not run for this repair;
-its branch trigger does not cover this fix branch. No timing benchmark yet.
+Full isolated Mailcow lab [53037763122](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/53037763122)
+passed 244/244, zero failures, on validation branch
+`feat/mailcow-message-verification-lab` at `83323793acad99106f13707de23cc4a2e6715764`.
+GitHub comparison verified only the lab harness differs from this repair candidate.
+Synthetic workflow [53037763202](https://github.com/doublednurseryama/miab-migration-toolkit/actions/runs/53037763202)
+also passed. Job 164229477119 logged P7 exact match and encryption PASS.
+Two captures of 250 synthetic messages each (254 commands per capture):
+
+| Environment | Run 1 (s) | Run 2 (s) |
+|---|---:|---:|
+| Bare Dovecot | 1.897 | 1.781 |
+| Restored plaintext container | 15.708 | 15.691 |
+| Encrypted Mailcow container | 16.388 | 15.981 |
+
+All six captures passed, repeated results were stable within each environment,
+and restored source and encrypted target matched exactly. Report artifact
+18360985710, SHA-256
+`68299324422e34ed77146f64e1792fd36a11678d58764ceae3f7ac606e5957ba`
+(as reported by GitHub). Timings are synthetic runner observations, not a
+production service guarantee; message sizes, folder counts, index state,
+and disk contention may differ. No approval implied for production capture.
 This receipt changes documentation only; the tested executable tree is unchanged.
 No production execution, merge, private message access or retransmission.
 
 LH fallback: canonical private journal and CLI unavailable; this is a
 provisional Git checkpoint for later reconciliation. Session: ChatGPT GPT-6.2,
-configured reasoning effort unavailable. Next authorized action: run the isolated
-Mailcow lab and benchmark scoped capture, review
-the exact commit. Separately approve any new private metadata capture; preserve
-legacy evidence and investigate differences before considering cutover.
+configured reasoning effort unavailable. Next action requires owner approval: a small, sequential, private metadata-only
+pilot on the existing source and staged target, pinned to the validated executable
+revision. Monitor service health and I/O, preserve old exports and failure reports,
+then review pilot results before authorizing a full recapture. No merge, deployment,
+mail retransmission, firewall changes, login release or DNS cutover authorized.
 
 ---
 
